@@ -14,6 +14,7 @@ import {
   ArrowDown,
   Check,
   Minus,
+  ArrowUpRight,
 } from "lucide-react";
 import {
   useTable,
@@ -121,15 +122,26 @@ export interface CellActions {
   ) => Promise<void>;
 }
 
+/** Where a single-column foreign key points. */
+export interface ColumnReference {
+  schema: string;
+  table: string;
+  column: string;
+}
+
 export interface ColumnInfo {
   name: string;
   pg_type: string;
   ordinal_position?: number;
+  /** Set when the column is the whole of a foreign key. */
+  references?: ColumnReference;
 }
 
 export interface FilterActions {
   onFiltersChange: (filters: ColumnFilter[]) => void;
   enumValues?: Record<string, string[]>;
+  /** Filters already applied when the table mounts; shown as active. */
+  initialFilters?: ColumnFilter[];
 }
 
 interface DataTableProps {
@@ -168,6 +180,11 @@ interface DataTableProps {
   };
   /** When provided, a refresh button is shown in the footer. */
   onRefresh?: () => void;
+  /**
+   * Open the row a foreign-key value points at. When provided, cells of
+   * columns with `references` get a jump button and a context-menu entry.
+   */
+  onFollowReference?: (reference: ColumnReference, value: unknown) => void;
 }
 
 export function DataTable({
@@ -187,6 +204,7 @@ export function DataTable({
   columnVisibilityKey,
   exportConfig,
   onRefresh,
+  onFollowReference,
 }: DataTableProps) {
   const toastContext = useToast();
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -206,7 +224,11 @@ export function DataTable({
     columnId: string;
     value: string;
   } | null>(null);
-  const [filtersVisible, setFiltersVisible] = useState(false);
+  // Open the filter row when the table starts filtered, so the filter that
+  // brought the user here is visible and easy to clear.
+  const [filtersVisible, setFiltersVisible] = useState(
+    () => (filterActions?.initialFilters?.length ?? 0) > 0,
+  );
   const [columnVisibility, setColumnVisibility] =
     useColumnVisibility(columnVisibilityKey);
   const [columnPinning, setColumnPinning] =
@@ -230,7 +252,14 @@ export function DataTable({
   } = useColumnFilters({
     onFiltersChange: filterActions?.onFiltersChange ?? (() => {}),
     debounceMs: 300,
+    initialFilters: filterActions?.initialFilters,
   });
+
+  // Read through a ref so the column definitions don't rebuild when the
+  // parent passes a new callback.
+  const followReferenceRef = useRef(onFollowReference);
+  followReferenceRef.current = onFollowReference;
+  const canFollowReferences = onFollowReference !== undefined;
 
   useEffect(() => {
     setSelectedIndices(new Set());
@@ -366,15 +395,38 @@ export function DataTable({
   const columns = useMemo<ColumnDef<typeof tableFeatureSet, GridRow>[]>(() => {
     // Prefer columnInfo if available
     if (columnInfo && columnInfo.length > 0) {
-      const keys = columnInfo.map((col) => col.name);
-      return keys.map((key) => {
+      return columnInfo.map((col) => {
+        const key = col.name;
         const type = columnTypeMap[key];
+        const reference = canFollowReferences ? col.references : undefined;
         return {
           accessorKey: key,
           header: key,
           cell: ({ getValue }) => {
             const value = getValue();
-            return formatValue(value);
+            const text = formatValue(value);
+            if (!reference || value === null || value === undefined) {
+              return text;
+            }
+            const target = `${reference.table}.${reference.column} = ${text}`;
+            return (
+              <span className={styles.fkCell}>
+                <span className={styles.fkValue}>{text}</span>
+                <button
+                  type="button"
+                  className={styles.fkLink}
+                  title={`Open ${target}`}
+                  aria-label={`Open ${target}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    followReferenceRef.current?.(reference, value);
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <ArrowUpRight size={12} />
+                </button>
+              </span>
+            );
           },
           meta: { type: type || "unknown" }, // Pass original PG type down
         };
@@ -397,7 +449,7 @@ export function DataTable({
         meta: { type }, // Store inferred type in meta
       };
     });
-  }, [data, columnInfo, columnTypeMap]);
+  }, [data, columnInfo, columnTypeMap, canFollowReferences]);
 
   // All column ids in their declaration order. Used by the visibility menu.
   const allColumnIds = useMemo(
@@ -1211,6 +1263,24 @@ export function DataTable({
                   }
                 : undefined
             }
+            followReference={(() => {
+              const reference = canFollowReferences
+                ? columnInfo?.find((c) => c.name === contextMenu.columnId)
+                    ?.references
+                : undefined;
+              const value =
+                rows[contextMenu.rowIndex]?.original[contextMenu.columnId];
+              if (!reference || value === null || value === undefined) {
+                return undefined;
+              }
+              return {
+                label: `Open ${reference.table}`,
+                onSelect: () => {
+                  closeContextMenu();
+                  followReferenceRef.current?.(reference, value);
+                },
+              };
+            })()}
             onClose={closeContextMenu}
           />,
           document.body,

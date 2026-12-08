@@ -113,6 +113,18 @@ pub struct ColumnInfo {
     /// Column position in the table (1-indexed, from information_schema)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ordinal_position: Option<i32>,
+    /// The column a single-column foreign key on this column points at.
+    /// Only set when reading a table page; lets the grid jump to the row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub references: Option<ColumnReference>,
+}
+
+/// The target of a single-column foreign key.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ColumnReference {
+    pub schema: String,
+    pub table: String,
+    pub column: String,
 }
 
 /// Result of a paginated table data query.
@@ -299,7 +311,12 @@ mod tests {
     #[test]
     fn special_characters_survive_the_url() {
         let password = "p@ss/w#rd?:%&= ü";
-        let options = parse(&config("db.example.com", "app user@corp", Some(password), "my db/1"));
+        let options = parse(&config(
+            "db.example.com",
+            "app user@corp",
+            Some(password),
+            "my db/1",
+        ));
 
         assert_eq!(options.get_host(), "db.example.com");
         assert_eq!(options.get_port(), 5432);
@@ -321,7 +338,9 @@ mod tests {
     fn socket_directory_becomes_a_socket() {
         let options = parse(&config("/var/run/postgresql", "postgres", None, "postgres"));
         assert_eq!(
-            options.get_socket().map(|p| p.to_string_lossy().into_owned()),
+            options
+                .get_socket()
+                .map(|p| p.to_string_lossy().into_owned()),
             Some("/var/run/postgresql".to_string())
         );
     }

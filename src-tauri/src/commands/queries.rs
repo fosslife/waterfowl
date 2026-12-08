@@ -22,6 +22,11 @@ fn get_connection(
         .ok_or_else(|| "Not connected".to_string())
 }
 
+/// The schema a command acts on: the one the caller named, or `public`.
+fn schema_or_default(schema: Option<String>) -> String {
+    schema.unwrap_or_else(|| "public".to_string())
+}
+
 /// Get list of schemas in the database.
 #[tauri::command]
 pub async fn get_schemas(
@@ -39,7 +44,7 @@ pub async fn get_tables(
     id: String,
     schema: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let conn = get_connection(&state, &id)?;
     conn.get_tables(&schema_name).await
 }
@@ -54,7 +59,7 @@ pub async fn get_table_data(
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<PaginatedTableData, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let limit_val = limit.unwrap_or(100);
     let offset_val = offset.unwrap_or(0);
 
@@ -73,7 +78,7 @@ pub async fn get_view_data(
     limit: Option<i64>,
     offset: Option<i64>,
 ) -> Result<PaginatedTableData, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let limit_val = limit.unwrap_or(100);
     let offset_val = offset.unwrap_or(0);
 
@@ -89,7 +94,7 @@ pub async fn get_database_info(
     id: String,
     schema: Option<String>,
 ) -> Result<DatabaseInfo, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let conn = get_connection(&state, &id)?;
     conn.get_database_info(&schema_name).await
 }
@@ -101,7 +106,7 @@ pub async fn get_schema_objects(
     id: String,
     schema: Option<String>,
 ) -> Result<SchemaObjects, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let conn = get_connection(&state, &id)?;
     conn.get_schema_objects(&schema_name).await
 }
@@ -114,7 +119,7 @@ pub async fn get_function_info(
     function_name: String,
     schema: Option<String>,
 ) -> Result<FunctionInfo, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let conn = get_connection(&state, &id)?;
     conn.get_function_info(&function_name, &schema_name).await
 }
@@ -127,7 +132,7 @@ pub async fn get_sequence_info(
     sequence_name: String,
     schema: Option<String>,
 ) -> Result<SequenceInfo, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let conn = get_connection(&state, &id)?;
     conn.get_sequence_info(&sequence_name, &schema_name).await
 }
@@ -140,7 +145,7 @@ pub async fn get_table_structure(
     table: String,
     schema: Option<String>,
 ) -> Result<TableStructure, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let conn = get_connection(&state, &id)?;
     conn.get_table_structure(&table, &schema_name).await
 }
@@ -156,7 +161,7 @@ pub async fn get_filtered_table_data(
     offset: Option<i64>,
     filters: Vec<ColumnFilter>,
 ) -> Result<PaginatedTableData, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
     let limit_val = limit.unwrap_or(100);
     let offset_val = offset.unwrap_or(0);
 
@@ -174,7 +179,7 @@ pub async fn get_enum_values(
     column: String,
     schema: Option<String>,
 ) -> Result<EnumValues, String> {
-    let schema_name = schema.unwrap_or_else(|| "public".to_string());
+    let schema_name = schema_or_default(schema);
 
     let conn = get_connection(&state, &id)?;
     conn.get_enum_values(&table, &column, &schema_name).await

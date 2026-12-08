@@ -425,7 +425,14 @@ function ConnectionWorkspace() {
           {activeTab?.type === "table" && (
             <div className={styles.tableView}>
               <div className={styles.tableContent}>
-                <TablePanel connectionId={id!} tab={activeTab as TableTab} />
+                {/* Keyed per tab so each keeps its own filters and page;
+                    without it a second tab on the same table (or any other
+                    table) inherited the previous tab's state. */}
+                <TablePanel
+                  key={activeTab.id}
+                  connectionId={id!}
+                  tab={activeTab as TableTab}
+                />
               </div>
             </div>
           )}
@@ -434,7 +441,11 @@ function ConnectionWorkspace() {
           {activeTab?.type === "view" && (
             <div className={styles.tableView}>
               <div className={styles.tableContent}>
-                <ViewPanel connectionId={id!} tab={activeTab as ViewTab} />
+                <ViewPanel
+                  key={activeTab.id}
+                  connectionId={id!}
+                  tab={activeTab as ViewTab}
+                />
               </div>
             </div>
           )}

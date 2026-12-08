@@ -83,6 +83,7 @@ pub fn decode_rows(
                     name: col.name().to_string(),
                     data_type: col.type_info().name().to_string(),
                     ordinal_position: None,
+                    references: None,
                 })
                 .collect()
         } else {

@@ -2,9 +2,11 @@
 
 mod decode;
 mod exec;
+mod relation;
 mod session;
 mod stream;
 
+use relation::RelationKind;
 pub use session::PgSession;
 pub use stream::StreamProgress;
 
@@ -12,13 +14,13 @@ use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, Row};
 
-use crate::sql::{qualified, quote_ident};
+use crate::sql::qualified;
 
 use crate::drivers::DatabaseDriver;
 use crate::types::{
-    ColumnFilter, ColumnInfo, ConnectionConfig, DatabaseInfo, EnumValues, FilterOperator,
-    FunctionInfo, IndexInfo, PaginatedTableData, QueryResult, SchemaObject, SchemaObjects,
-    SequenceInfo, TableColumn, TableStructure,
+    ColumnFilter, ConnectionConfig, DatabaseInfo, EnumValues, FunctionInfo, IndexInfo,
+    PaginatedTableData, QueryResult, SchemaObject, SchemaObjects, SequenceInfo, TableColumn,
+    TableStructure,
 };
 
 /// PostgreSQL driver wrapping a connection pool.
@@ -54,6 +56,14 @@ impl PostgresDriver {
     /// Create a session that runs statements on a dedicated connection.
     pub fn open_session(&self) -> PgSession {
         PgSession::new(self.url.clone())
+    }
+
+    /// Check that `config` can connect, without keeping the connection.
+    /// An associated function rather than part of `DatabaseDriver`, which is
+    /// for drivers that are already connected.
+    pub async fn test_connection(config: &ConnectionConfig) -> Result<String, String> {
+        probe(config, &config.to_connection_url()).await?;
+        Ok("Connection successful".to_string())
     }
 }
 
@@ -152,11 +162,6 @@ fn pg_cast_type(udt_name: &str) -> String {
 
 #[async_trait]
 impl DatabaseDriver for PostgresDriver {
-    async fn test_connection(config: &ConnectionConfig) -> Result<String, String> {
-        probe(config, &config.to_connection_url()).await?;
-        Ok("Connection successful".to_string())
-    }
-
     async fn get_schemas(&self) -> Result<Vec<String>, String> {
         let rows = sqlx::query(
             r#"
@@ -201,79 +206,8 @@ impl DatabaseDriver for PostgresDriver {
         limit: i64,
         offset: i64,
     ) -> Result<PaginatedTableData, String> {
-        // Sanitize table and schema names
-        if !table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid table name".to_string());
-        }
-        if !schema.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid schema name".to_string());
-        }
-
-        // Fetch column metadata with ordinal positions (preserves schema order)
-        let column_rows = sqlx::query(
-            r#"
-            SELECT column_name, udt_name, ordinal_position
-            FROM information_schema.columns
-            WHERE table_schema = $1 AND table_name = $2
-            ORDER BY ordinal_position
-            "#,
-        )
-        .bind(schema)
-        .bind(table)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let ordered_columns: Vec<ColumnInfo> = column_rows
-            .iter()
-            .map(|r| {
-                let name: String = r.get("column_name");
-                let data_type: String = r.get("udt_name");
-                let ordinal: i32 = r.get("ordinal_position");
-                ColumnInfo {
-                    name,
-                    data_type: data_type.to_uppercase(),
-                    ordinal_position: Some(ordinal),
-                }
-            })
-            .collect();
-
-        // Get estimated total count from pg_class (O(1) catalog lookup).
-        // This avoids a full sequential scan that COUNT(*) would require on
-        // large tables due to PostgreSQL's MVCC.
-        let count_row = sqlx::query(
-            r#"
-            SELECT c.reltuples::bigint AS estimate
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relname = $1 AND n.nspname = $2
-            "#,
-        )
-        .bind(table)
-        .bind(schema)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let total_count: i64 = count_row.try_get::<i64, _>("estimate").unwrap_or(0).max(0);
-
-        // Fetch paginated data. Identifiers are quoted; limit/offset are i64.
-        let rows = sqlx::query(AssertSqlSafe(format!(
-            "SELECT * FROM {} LIMIT {} OFFSET {}",
-            qualified(schema, table),
-            limit,
-            offset
-        )))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let (results, columns_info) = decode::decode_rows(&rows, Some(ordered_columns));
-
-        Ok(PaginatedTableData {
-            rows: results,
-            total_count,
-            columns: columns_info,
-        })
+        self.read_page(schema, table, RelationKind::Table, &[], limit, offset)
+            .await
     }
 
     async fn get_database_info(&self, schema: &str) -> Result<DatabaseInfo, String> {
@@ -448,74 +382,8 @@ impl DatabaseDriver for PostgresDriver {
         limit: i64,
         offset: i64,
     ) -> Result<PaginatedTableData, String> {
-        // Sanitize view and schema names
-        if !view.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid view name".to_string());
-        }
-        if !schema.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid schema name".to_string());
-        }
-
-        // Fetch column metadata with ordinal positions (views also have columns in information_schema)
-        let column_rows = sqlx::query(
-            r#"
-            SELECT column_name, udt_name, ordinal_position
-            FROM information_schema.columns
-            WHERE table_schema = $1 AND table_name = $2
-            ORDER BY ordinal_position
-            "#,
-        )
-        .bind(schema)
-        .bind(view)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let ordered_columns: Vec<ColumnInfo> = column_rows
-            .iter()
-            .map(|r| {
-                let name: String = r.get("column_name");
-                let data_type: String = r.get("udt_name");
-                let ordinal: i32 = r.get("ordinal_position");
-                ColumnInfo {
-                    name,
-                    data_type: data_type.to_uppercase(),
-                    ordinal_position: Some(ordinal),
-                }
-            })
-            .collect();
-
-        // Get total count (may fail for complex views)
-        let count_result = sqlx::query(AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM {}",
-            qualified(schema, view)
-        )))
-        .fetch_one(&self.pool)
-        .await;
-
-        let total_count: i64 = match count_result {
-            Ok(row) => row.get(0),
-            Err(_) => -1, // Indicate unknown count
-        };
-
-        // Fetch paginated data (read-only). Identifiers are quoted; limit/offset are i64.
-        let rows = sqlx::query(AssertSqlSafe(format!(
-            "SELECT * FROM {} LIMIT {} OFFSET {}",
-            qualified(schema, view),
-            limit,
-            offset
-        )))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let (results, columns_info) = decode::decode_rows(&rows, Some(ordered_columns));
-
-        Ok(PaginatedTableData {
-            rows: results,
-            total_count,
-            columns: columns_info,
-        })
+        self.read_page(schema, view, RelationKind::View, &[], limit, offset)
+            .await
     }
 
     async fn get_function_info(
@@ -776,291 +644,8 @@ impl DatabaseDriver for PostgresDriver {
         offset: i64,
         filters: &[ColumnFilter],
     ) -> Result<PaginatedTableData, String> {
-        // Sanitize table and schema names
-        if !table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid table name".to_string());
-        }
-        if !schema.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid schema name".to_string());
-        }
-
-        // Fetch column metadata. We grab `udt_schema` too so that casts to user-defined
-        // types (enums etc.) can be schema-qualified — otherwise Postgres errors with
-        // "type \"foo\" does not exist" when the type's schema isn't on search_path.
-        let column_rows = sqlx::query(
-            r#"
-            SELECT column_name, udt_name, udt_schema, ordinal_position
-            FROM information_schema.columns
-            WHERE table_schema = $1 AND table_name = $2
-            ORDER BY ordinal_position
-            "#,
-        )
-        .bind(schema)
-        .bind(table)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let ordered_columns: Vec<ColumnInfo> = column_rows
-            .iter()
-            .map(|r| {
-                let name: String = r.get("column_name");
-                let data_type: String = r.get("udt_name");
-                let ordinal: i32 = r.get("ordinal_position");
-                ColumnInfo {
-                    name,
-                    data_type: data_type.to_uppercase(),
-                    ordinal_position: Some(ordinal),
-                }
-            })
-            .collect();
-
-        // Build column type lookup: column_name -> udt_name (uppercased)
-        let column_type_map: std::collections::HashMap<&str, &str> = ordered_columns
-            .iter()
-            .map(|c| (c.name.as_str(), c.data_type.as_str()))
-            .collect();
-
-        // Parallel map: column_name -> (udt_name_original_case, udt_schema). We need the
-        // original-case udt_name because user-defined type names are case-sensitive in
-        // pg_type — uppercasing/lowercasing for display would break casts.
-        let column_udt_map: std::collections::HashMap<String, (String, String)> = column_rows
-            .iter()
-            .map(|r| {
-                let name: String = r.get("column_name");
-                let udt_name: String = r.get("udt_name");
-                let udt_schema: String = r.get("udt_schema");
-                (name, (udt_name, udt_schema))
-            })
-            .collect();
-
-        // Build valid column name set for validation
-        let valid_columns: std::collections::HashSet<&str> =
-            column_type_map.keys().copied().collect();
-
-        // Build WHERE clause from filters using parameterized queries
-        let mut where_clauses: Vec<String> = Vec::new();
-        let mut bind_values: Vec<String> = Vec::new();
-        let mut param_index: usize = 1; // Parameters start at $1 (schema/table are string-interpolated, not bound)
-
-        for filter in filters {
-            // Validate column name against schema
-            if !valid_columns.contains(filter.column.as_str()) {
-                continue; // Skip invalid column names silently
-            }
-
-            let col_quoted = quote_ident(&filter.column);
-            let col_type = column_type_map
-                .get(filter.column.as_str())
-                .copied()
-                .unwrap_or("TEXT");
-            let is_text_type = matches!(
-                col_type,
-                "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "CITEXT"
-            );
-
-            match filter.operator {
-                FilterOperator::IsNull => {
-                    where_clauses.push(format!("{} IS NULL", col_quoted));
-                }
-                FilterOperator::IsNotNull => {
-                    where_clauses.push(format!("{} IS NOT NULL", col_quoted));
-                }
-                // ILIKE operators: always cast column to text (can't use B-tree indexes for
-                // pattern matching anyway, and the user explicitly wants string matching)
-                FilterOperator::Contains => {
-                    if let Some(ref val) = filter.value {
-                        where_clauses.push(format!("{}::text ILIKE ${}", col_quoted, param_index));
-                        bind_values.push(format!("%{}%", val));
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::StartsWith => {
-                    if let Some(ref val) = filter.value {
-                        where_clauses.push(format!("{}::text ILIKE ${}", col_quoted, param_index));
-                        bind_values.push(format!("{}%", val));
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::EndsWith => {
-                    if let Some(ref val) = filter.value {
-                        where_clauses.push(format!("{}::text ILIKE ${}", col_quoted, param_index));
-                        bind_values.push(format!("%{}", val));
-                        param_index += 1;
-                    }
-                }
-                // Exact / comparison operators: cast the parameter to the column's type
-                // so Postgres can use B-tree indexes on the column
-                FilterOperator::Equals => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} = ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} = ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::NotEquals => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} != ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} != ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::GreaterThan => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} > ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} > ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::LessThan => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} < ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} < ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::GreaterThanOrEqual => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} >= ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} >= ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::LessThanOrEqual => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} <= ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} <= ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-            }
-        }
-
-        let where_sql = if where_clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", where_clauses.join(" AND "))
-        };
-
-        let qualified_table = qualified(schema, table);
-
-        // When no filters are active, use the fast pg_class.reltuples estimate
-        // instead of COUNT(*) which requires a full table scan.
-        let total_count: i64 = if where_clauses.is_empty() {
-            let count_row = sqlx::query(
-                r#"
-                SELECT c.reltuples::bigint AS estimate
-                FROM pg_class c
-                JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE c.relname = $1 AND n.nspname = $2
-                "#,
-            )
-            .bind(table)
-            .bind(schema)
-            .fetch_one(&self.pool)
+        self.read_page(schema, table, RelationKind::Table, filters, limit, offset)
             .await
-            .map_err(|e| e.to_string())?;
-            count_row.try_get::<i64, _>("estimate").unwrap_or(0).max(0)
-        } else {
-            // Filters applied — exact count is needed
-            let count_sql = format!("SELECT COUNT(*) FROM {}{}", qualified_table, where_sql);
-            // Identifiers quoted, filter values bound — see the WHERE builder above.
-            let mut count_query = sqlx::query(AssertSqlSafe(count_sql));
-            for val in &bind_values {
-                count_query = count_query.bind(val);
-            }
-            let count_row = count_query
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            count_row.get(0)
-        };
-
-        // Fetch filtered paginated data
-        let data_sql = format!(
-            "SELECT * FROM {}{} LIMIT {} OFFSET {}",
-            qualified_table, where_sql, limit, offset
-        );
-        eprintln!(
-            "[get_filtered_table_data] SQL: {} | binds: {:?}",
-            data_sql, bind_values
-        );
-        let mut data_query = sqlx::query(AssertSqlSafe(data_sql));
-        for val in &bind_values {
-            data_query = data_query.bind(val);
-        }
-        let rows = data_query.fetch_all(&self.pool).await.map_err(|e| {
-            eprintln!("[get_filtered_table_data] error: {}", e);
-            e.to_string()
-        })?;
-
-        let (results, columns_info) = decode::decode_rows(&rows, Some(ordered_columns));
-
-        Ok(PaginatedTableData {
-            rows: results,
-            total_count,
-            columns: columns_info,
-        })
     }
 
     async fn get_enum_values(
@@ -1202,15 +787,23 @@ mod dev_database_tests {
             driver: "postgres".to_string(),
             default_schema: "public".to_string(),
         };
-        let outcome = PostgresDriver::connect(&config).await;
+        // The pool connects lazily, so query through it before dropping the
+        // role: that proves the pool's own logins work, not just the probe.
+        let outcome = match PostgresDriver::connect(&config).await {
+            Ok(driver) => {
+                let schemas = driver.get_schemas().await;
+                driver.pool.close().await;
+                schemas.map_err(|e| format!("query over the pool: {e}"))
+            }
+            Err(e) => Err(format!("connect: {e}")),
+        };
 
         sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE IF EXISTS {role};")))
             .execute(&admin)
             .await
             .expect("drop role");
 
-        let driver = outcome.expect("connect with special-character password");
-        let schemas = driver.get_schemas().await.expect("query over the pool");
+        let schemas = outcome.expect("special-character password");
         assert!(schemas.iter().any(|s| s == "public"));
     }
 }

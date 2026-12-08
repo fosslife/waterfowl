@@ -26,11 +26,6 @@ use std::sync::atomic::AtomicBool;
 /// through a unified interface.
 #[async_trait]
 pub trait DatabaseDriver: Send + Sync {
-    /// Test if a connection can be established with the given config.
-    async fn test_connection(config: &ConnectionConfig) -> Result<String, String>
-    where
-        Self: Sized;
-
     /// Get list of schemas in the database.
     async fn get_schemas(&self) -> Result<Vec<String>, String>;
 
@@ -213,11 +208,6 @@ impl DriverConnection {
 // Implement DatabaseDriver for DriverConnection by delegating to the inner driver
 #[async_trait]
 impl DatabaseDriver for DriverConnection {
-    async fn test_connection(_config: &ConnectionConfig) -> Result<String, String> {
-        // Use DriverConnection::test() instead
-        Err("Use DriverConnection::test() for testing connections".to_string())
-    }
-
     async fn get_schemas(&self) -> Result<Vec<String>, String> {
         match self {
             DriverConnection::Postgres(driver) => driver.get_schemas().await,

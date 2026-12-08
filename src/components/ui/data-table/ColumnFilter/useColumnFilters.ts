@@ -6,6 +6,12 @@ interface UseColumnFiltersOptions {
   debounceMs?: number;
   /** Callback fired when debounced filters change */
   onFiltersChange: (filters: ColumnFilter[]) => void;
+  /**
+   * Filters already applied when the table mounts. They seed the inputs so
+   * the user can see and clear them; `onFiltersChange` is not fired for them,
+   * since the caller fetched with them already.
+   */
+  initialFilters?: ColumnFilter[];
 }
 
 interface FilterInputState {
@@ -16,11 +22,19 @@ interface FilterInputState {
 export function useColumnFilters({
   debounceMs = 300,
   onFiltersChange,
+  initialFilters,
 }: UseColumnFiltersOptions) {
   // Raw input state per column (not yet debounced)
   const [filterInputs, setFilterInputs] = useState<
     Record<string, FilterInputState>
-  >({});
+  >(() =>
+    Object.fromEntries(
+      (initialFilters ?? []).map((f) => [
+        f.column,
+        { operator: f.operator, value: f.value ?? "" },
+      ]),
+    ),
+  );
 
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 

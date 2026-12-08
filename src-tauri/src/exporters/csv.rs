@@ -179,6 +179,7 @@ mod tests {
             name: name.to_string(),
             data_type: "TEXT".to_string(),
             ordinal_position: None,
+            references: None,
         }
     }
 
