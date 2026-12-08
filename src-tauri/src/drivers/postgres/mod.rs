@@ -1154,3 +1154,63 @@ mod tests {
         assert!(err.to_lowercase().contains("refused"), "got: {err}");
     }
 }
+
+#[cfg(test)]
+mod dev_database_tests {
+    use super::*;
+
+    /// Matches `dev/compose.yaml` and `dev/seed.ts`.
+    const DEV_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/waterfowl_test";
+
+    /// A role whose password breaks an unencoded URL in every way it can:
+    /// `/` and `?` and `#` end the authority early, `@` moves the host, `:`
+    /// and `%` confuse the userinfo.
+    #[tokio::test]
+    async fn password_with_url_special_characters_connects() {
+        let admin = match PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect(DEV_DATABASE_URL)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => {
+                eprintln!("skipping: dev database unreachable ({e})");
+                return;
+            }
+        };
+
+        let role = "waterfowl_url_probe";
+        let password = "p@ss/w#rd?:%&=";
+        // DDL takes no bind parameters; the literal is quoted by doubling `'`.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD '{}';",
+            password.replace('\'', "''")
+        )))
+        .execute(&admin)
+        .await
+        .expect("create role");
+
+        let config = ConnectionConfig {
+            id: None,
+            name: "probe".to_string(),
+            host: "localhost".to_string(),
+            port: "5432".to_string(),
+            user: role.to_string(),
+            password: Some(password.to_string()),
+            database: "waterfowl_test".to_string(),
+            driver: "postgres".to_string(),
+            default_schema: "public".to_string(),
+        };
+        let outcome = PostgresDriver::connect(&config).await;
+
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE IF EXISTS {role};")))
+            .execute(&admin)
+            .await
+            .expect("drop role");
+
+        let driver = outcome.expect("connect with special-character password");
+        let schemas = driver.get_schemas().await.expect("query over the pool");
+        assert!(schemas.iter().any(|s| s == "public"));
+    }
+}

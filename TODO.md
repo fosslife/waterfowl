@@ -28,9 +28,12 @@ Welcome page. New, edit and duplicate share `ConnectionModal`; the old
 for the open connection reconnects it. Connecting probes once with a 10s
 timeout instead of letting the pool retry for 30s and report `PoolTimedOut`.
 
-- **Passwords with `/`, `#`, `?` or `@` can't connect.** `to_connection_url`
-  in `types.rs` interpolates user and password into the URL unencoded. Build
-  `PgConnectOptions` field by field instead (sessions reuse the URL too).
+- ~~**Passwords with `/`, `#`, `?` or `@` can't connect.**~~ Fixed:
+  `to_connection_url` percent-encodes user, password and database, brackets
+  IPv6 hosts and encodes socket paths. It stays a URL rather than
+  `PgConnectOptions` built field by field because sqlx only applies `.pgpass`
+  while parsing a URL. Covered by `types::tests` and
+  `password_with_url_special_characters_connects` (needs the dev database).
 - **Switching connections leaves the previous pool open.** Only the Close
   button and delete call `close_connection`; navigating to another connection
   keeps the old pool alive until the app quits.
@@ -117,7 +120,7 @@ order it has already cost us:
 
 ### 3. 🧹 "Vibe Coded" Junk & Code Smells (Duplicate Logic)
 
-- **Useless Fallback Match:** In `types.rs`, `ConnectionConfig::to_connection_url()` checks for `"postgres"` and returns a formatted URL, and then the default catch-all `_` arm falls back and literally returns the identical `"postgres"` formatted string anyway. This is definitively "AI filler space."
+- ~~**Useless Fallback Match:**~~ Gone with the URL encoding rewrite. Original note: In `types.rs`, `ConnectionConfig::to_connection_url()` checks for `"postgres"` and returns a formatted URL, and then the default catch-all `_` arm falls back and literally returns the identical `"postgres"` formatted string anyway. This is definitively "AI filler space."
 - **Redundant Table Querying:** `get_table_data` and `get_filtered_table_data` are ~95% identical block-for-block (around 100 lines duplicated). `get_table_data` shouldn't even exist as a separate implementation; it should either just call `get_filtered_table_data` passing an empty `[]` filter array, or both should share a common helper.
 - **Duplicate Column Extraction SQL:** The exact same large 15-line SQL query asking `information_schema.columns` for `udt_name` and `ordinal_position` is copied verbatim three times across `get_table_data`, `get_filtered_table_data`, and `get_view_data`. This should absolutely be abstracted into a private `get_column_metadata` method.
 - **Repeated Default Unwraps:** In `commands/queries.rs`, the line `let schema_name = schema.unwrap_or_else(|| "public".to_string());` is copy-pasted identically 10 times across 10 commands.

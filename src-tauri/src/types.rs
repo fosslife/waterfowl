@@ -22,21 +22,54 @@ fn default_schema() -> String {
 
 impl ConnectionConfig {
     /// Builds a connection URL for the database.
+    /// The `postgres://` URL for this connection.
+    ///
+    /// Every part a user types is percent-encoded: interpolated raw, a password
+    /// containing `/`, `#`, `?` or `@` split the URL in the wrong place and the
+    /// connection failed, or went to the wrong host. sqlx decodes the parts
+    /// again when it parses the URL, and still applies `.pgpass` and the `PG*`
+    /// environment variables the way it always did.
     pub fn to_connection_url(&self) -> String {
-        let password = self.password.clone().unwrap_or_default();
-        match self.driver.as_str() {
-            "postgres" | "postgresql" => {
-                format!(
-                    "postgres://{}:{}@{}:{}/{}",
-                    self.user, password, self.host, self.port, self.database
-                )
-            }
-            // Future: Add MySQL, SQLite, etc.
-            _ => format!(
-                "postgres://{}:{}@{}:{}/{}",
-                self.user, password, self.host, self.port, self.database
-            ),
+        let mut url = format!("postgres://{}", encode_url_part(&self.user));
+        if let Some(password) = self.password.as_deref().filter(|p| !p.is_empty()) {
+            url.push(':');
+            url.push_str(&encode_url_part(password));
         }
+        url.push('@');
+        url.push_str(&url_host(self.host.trim()));
+        url.push(':');
+        url.push_str(self.port.trim());
+        url.push('/');
+        url.push_str(&encode_url_part(&self.database));
+        url
+    }
+}
+
+/// Percent-encode everything but RFC 3986's unreserved characters.
+fn encode_url_part(part: &str) -> String {
+    let mut out = String::with_capacity(part.len());
+    for byte in part.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// The host as it has to appear in the URL. sqlx decodes a Unix socket
+/// directory (a host starting with `/`), so that is encoded; an IPv6 literal
+/// goes in brackets; a hostname or IPv4 address is used as is, because sqlx
+/// passes it through without decoding.
+fn url_host(host: &str) -> String {
+    if host.starts_with('/') {
+        encode_url_part(host)
+    } else if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
     }
 }
 
@@ -229,4 +262,67 @@ pub struct ColumnFilter {
 #[derive(Serialize)]
 pub struct EnumValues {
     pub values: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::postgres::PgConnectOptions;
+
+    fn config(host: &str, user: &str, password: Option<&str>, database: &str) -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "test".to_string(),
+            host: host.to_string(),
+            port: "5432".to_string(),
+            user: user.to_string(),
+            password: password.map(str::to_string),
+            database: database.to_string(),
+            driver: "postgres".to_string(),
+            default_schema: "public".to_string(),
+        }
+    }
+
+    fn parse(config: &ConnectionConfig) -> PgConnectOptions {
+        config
+            .to_connection_url()
+            .parse()
+            .unwrap_or_else(|e| panic!("{} did not parse: {e}", config.to_connection_url()))
+    }
+
+    /// `PgConnectOptions` has no password getter; its derived `Debug` is the
+    /// only way to see what sqlx will send.
+    fn parsed_password(options: &PgConnectOptions) -> String {
+        format!("{options:?}")
+    }
+
+    #[test]
+    fn special_characters_survive_the_url() {
+        let password = "p@ss/w#rd?:%&= ü";
+        let options = parse(&config("db.example.com", "app user@corp", Some(password), "my db/1"));
+
+        assert_eq!(options.get_host(), "db.example.com");
+        assert_eq!(options.get_port(), 5432);
+        assert_eq!(options.get_username(), "app user@corp");
+        assert_eq!(options.get_database(), Some("my db/1"));
+        assert!(
+            parsed_password(&options).contains(&format!("password: Some({password:?})")),
+            "{options:?}"
+        );
+    }
+
+    #[test]
+    fn ipv6_host_is_bracketed() {
+        let options = parse(&config("::1", "postgres", None, "postgres"));
+        assert_eq!(options.get_host(), "[::1]");
+    }
+
+    #[test]
+    fn socket_directory_becomes_a_socket() {
+        let options = parse(&config("/var/run/postgresql", "postgres", None, "postgres"));
+        assert_eq!(
+            options.get_socket().map(|p| p.to_string_lossy().into_owned()),
+            Some("/var/run/postgresql".to_string())
+        );
+    }
 }
