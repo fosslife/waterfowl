@@ -10,7 +10,9 @@ pub use stream::StreamProgress;
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::{Connection, Row};
+use sqlx::{AssertSqlSafe, Connection, Row};
+
+use crate::sql::{qualified, quote_ident};
 
 use crate::drivers::DatabaseDriver;
 use crate::types::{
@@ -74,7 +76,7 @@ fn pg_cast_target(udt_name_upper: &str, udt_name_original: &str, udt_schema: &st
         | "CHAR" | "BPCHAR" | "NAME" | "CITEXT" => pg_cast_type(udt_name_upper),
         // User-defined type — qualify with the schema where the type lives, and use
         // the original-case name so quoted identifiers match.
-        _ => format!("\"{}\".\"{}\"", udt_schema, udt_name_original),
+        _ => qualified(udt_schema, udt_name_original),
     }
 }
 
@@ -231,11 +233,13 @@ impl DatabaseDriver for PostgresDriver {
         .map_err(|e| e.to_string())?;
         let total_count: i64 = count_row.try_get::<i64, _>("estimate").unwrap_or(0).max(0);
 
-        // Fetch paginated data
-        let rows = sqlx::query(&format!(
-            "SELECT * FROM \"{}\".\"{}\" LIMIT {} OFFSET {}",
-            schema, table, limit, offset
-        ))
+        // Fetch paginated data. Identifiers are quoted; limit/offset are i64.
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT * FROM {} LIMIT {} OFFSET {}",
+            qualified(schema, table),
+            limit,
+            offset
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -459,21 +463,25 @@ impl DatabaseDriver for PostgresDriver {
             .collect();
 
         // Get total count (may fail for complex views)
-        let count_result =
-            sqlx::query(&format!("SELECT COUNT(*) FROM \"{}\".\"{}\"", schema, view))
-                .fetch_one(&self.pool)
-                .await;
+        let count_result = sqlx::query(AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM {}",
+            qualified(schema, view)
+        )))
+        .fetch_one(&self.pool)
+        .await;
 
         let total_count: i64 = match count_result {
             Ok(row) => row.get(0),
             Err(_) => -1, // Indicate unknown count
         };
 
-        // Fetch paginated data (read-only)
-        let rows = sqlx::query(&format!(
-            "SELECT * FROM \"{}\".\"{}\" LIMIT {} OFFSET {}",
-            schema, view, limit, offset
-        ))
+        // Fetch paginated data (read-only). Identifiers are quoted; limit/offset are i64.
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT * FROM {} LIMIT {} OFFSET {}",
+            qualified(schema, view),
+            limit,
+            offset
+        )))
         .fetch_all(&self.pool)
         .await
         .map_err(|e| e.to_string())?;
@@ -564,10 +572,10 @@ impl DatabaseDriver for PostgresDriver {
         .map_err(|e| format!("Sequence not found: {}", e))?;
 
         // Get current value using dynamic SQL
-        let current_row = sqlx::query(&format!(
-            "SELECT last_value FROM \"{}\".\"{}\"",
-            schema, sequence_name
-        ))
+        let current_row = sqlx::query(AssertSqlSafe(format!(
+            "SELECT last_value FROM {}",
+            qualified(schema, sequence_name)
+        )))
         .fetch_one(&self.pool)
         .await;
 
@@ -818,7 +826,7 @@ impl DatabaseDriver for PostgresDriver {
                 continue; // Skip invalid column names silently
             }
 
-            let col_quoted = format!("\"{}\"", filter.column);
+            let col_quoted = quote_ident(&filter.column);
             let col_type = column_type_map
                 .get(filter.column.as_str())
                 .copied()
@@ -971,7 +979,7 @@ impl DatabaseDriver for PostgresDriver {
             format!(" WHERE {}", where_clauses.join(" AND "))
         };
 
-        let qualified_table = format!("\"{}\".\"{}\"", schema, table);
+        let qualified_table = qualified(schema, table);
 
         // When no filters are active, use the fast pg_class.reltuples estimate
         // instead of COUNT(*) which requires a full table scan.
@@ -993,7 +1001,8 @@ impl DatabaseDriver for PostgresDriver {
         } else {
             // Filters applied — exact count is needed
             let count_sql = format!("SELECT COUNT(*) FROM {}{}", qualified_table, where_sql);
-            let mut count_query = sqlx::query(&count_sql);
+            // Identifiers quoted, filter values bound — see the WHERE builder above.
+            let mut count_query = sqlx::query(AssertSqlSafe(count_sql));
             for val in &bind_values {
                 count_query = count_query.bind(val);
             }
@@ -1013,7 +1022,7 @@ impl DatabaseDriver for PostgresDriver {
             "[get_filtered_table_data] SQL: {} | binds: {:?}",
             data_sql, bind_values
         );
-        let mut data_query = sqlx::query(&data_sql);
+        let mut data_query = sqlx::query(AssertSqlSafe(data_sql));
         for val in &bind_values {
             data_query = data_query.bind(val);
         }

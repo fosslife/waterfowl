@@ -7,13 +7,14 @@
 
 use futures::TryStreamExt;
 use serde_json::Value;
-use sqlx::Row;
+use sqlx::{AssertSqlSafe, Row};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::{pg_cast_target, PostgresDriver};
 use crate::drivers::postgres::decode::decode_pg_row_values;
+use crate::sql::{qualified, quote_ident};
 use crate::types::{ColumnFilter, ColumnInfo, FilterOperator};
 
 /// Progress snapshot emitted to subscribers while a stream is in flight.
@@ -115,7 +116,7 @@ impl PostgresDriver {
                 continue;
             }
 
-            let col_quoted = format!("\"{}\"", filter.column);
+            let col_quoted = quote_ident(&filter.column);
             let col_type = schema
                 .type_map
                 .get(filter.column.as_str())
@@ -245,7 +246,7 @@ impl PostgresDriver {
         }
 
         let sql = format!("SELECT COUNT(*) FROM {}{}", qualified_table, where_sql);
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(AssertSqlSafe(sql));
         for v in binds {
             q = q.bind(v);
         }
@@ -287,7 +288,7 @@ impl PostgresDriver {
 
         let filter_schema = self.fetch_filter_schema(table, schema).await?;
         let (where_sql, binds) = Self::build_filter_where(filters, &filter_schema);
-        let qualified = format!("\"{}\".\"{}\"", schema, table);
+        let qualified = qualified(schema, table);
 
         // Best-effort total estimate for the progress UI. Failures are
         // non-fatal — the UI will just show indeterminate progress.
@@ -298,7 +299,7 @@ impl PostgresDriver {
             .flatten();
 
         let sql = format!("SELECT * FROM {}{}", qualified, where_sql);
-        let mut query = sqlx::query(&sql);
+        let mut query = sqlx::query(AssertSqlSafe(sql));
         for v in &binds {
             query = query.bind(v);
         }

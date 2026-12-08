@@ -7,7 +7,7 @@
 
 use futures::TryStreamExt;
 use sqlx::postgres::{PgConnection, PgRow};
-use sqlx::{Either, Executor};
+use sqlx::{AssertSqlSafe, Either, Executor};
 
 use super::decode;
 use crate::types::QueryResult;
@@ -44,7 +44,9 @@ pub(super) async fn run_statement(
     // however many rows actually changed. Called through `Executor` because
     // `Query::fetch_many` is deprecated for its multi-statement semantics,
     // which we don't rely on: statements are split before they get here.
-    let mut stream = conn.fetch_many(sqlx::query(query));
+    // The SQL is whatever the user typed into the editor; running it as-is is
+    // the point, so there is nothing to audit.
+    let mut stream = conn.fetch_many(sqlx::query(AssertSqlSafe(query)));
 
     let mut rows: Vec<PgRow> = Vec::new();
     let mut rows_affected: u64 = 0;

@@ -20,6 +20,7 @@
 mod commands;
 mod drivers;
 mod exporters;
+mod sql;
 mod state;
 mod types;
 

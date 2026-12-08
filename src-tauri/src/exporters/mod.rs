@@ -272,7 +272,10 @@ mod tests {
             "\"public\".\"product_reviews\"",
             "\"public\".\"export_replay_check\"",
         );
-        let replay_result = sqlx::raw_sql(&replay).execute(&pool).await;
+        // Replaying our own generated script is what this test exercises.
+        let replay_result = sqlx::raw_sql(sqlx::AssertSqlSafe(replay))
+            .execute(&pool)
+            .await;
 
         let source_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM product_reviews")
             .fetch_one(&pool)
