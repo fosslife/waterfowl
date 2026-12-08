@@ -16,12 +16,9 @@ import { SchemaSidebar, SchemaObjects } from "@components/SchemaSidebar";
 import { DatabaseDashboard, DatabaseInfo } from "@components/DatabaseDashboard";
 import { SqlEditorTab } from "@components/SqlEditorTab";
 import { useConnections } from "@context/ConnectionsContext";
+import { useConnectionActions } from "@context/ConnectionActionsContext";
 import { useToast } from "@context/ToastContext";
-import {
-  recordConnectionUsage,
-  deleteConnection,
-  getConnection,
-} from "@services/connections";
+import { recordConnectionUsage, getConnection } from "@services/connections";
 import {
   TabProvider,
   useTabs,
@@ -43,7 +40,9 @@ import { SequencePanel } from "./SequencePanel";
 function ConnectionWorkspace() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { connections, refreshConnections } = useConnections();
+  const { connections } = useConnections();
+  const { openEditConnection, requestDeleteConnection } =
+    useConnectionActions();
   const toast = useToast();
   const {
     tabs,
@@ -67,7 +66,6 @@ function ConnectionWorkspace() {
 
   // UI state
   const [error, setError] = useState<string | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
 
   const connection = connections.find((c) => c.id === id);
@@ -231,23 +229,8 @@ function ConnectionWorkspace() {
     }
   };
 
-  const handleDelete = async () => {
-    if (!confirm("Are you sure you want to delete this connection?")) return;
-    setIsDeleting(true);
-    try {
-      // Close the active connection first
-      await invoke("close_connection", { id });
-      // Delete from SQLite storage
-      await deleteConnection(id!);
-      await refreshConnections();
-      toast.success("Connection deleted");
-      navigate("/");
-    } catch (e: any) {
-      console.error(e);
-      toast.error(`Failed to delete connection: ${e}`);
-      setIsDeleting(false);
-    }
-  };
+  const handleEdit = () => openEditConnection(id!);
+  const handleDelete = () => requestDeleteConnection(id!);
 
   const handleRetry = () => {
     setIsRetrying(true);
@@ -283,7 +266,7 @@ function ConnectionWorkspace() {
             </Button>
             <Button
               variant="ghost"
-              onClick={() => navigate(`/connection/edit/${id}`)}
+              onClick={handleEdit}
               className={styles.errorActionBtn}
             >
               <Edit size={14} /> Edit
@@ -291,7 +274,7 @@ function ConnectionWorkspace() {
             <Button
               variant="danger"
               onClick={handleDelete}
-              disabled={isDeleting}
+              title="Delete Connection"
             >
               <Trash2 size={14} />
             </Button>
@@ -371,7 +354,7 @@ function ConnectionWorkspace() {
             Close
           </button>
           <button
-            onClick={() => navigate(`/connection/edit/${id}`)}
+            onClick={handleEdit}
             title="Edit Connection"
             className={styles.actionBtn}
           >
@@ -379,7 +362,6 @@ function ConnectionWorkspace() {
           </button>
           <button
             onClick={handleDelete}
-            disabled={isDeleting}
             title="Delete Connection"
             className={styles.actionBtn}
           >

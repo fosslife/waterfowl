@@ -11,17 +11,23 @@ import {
   Keyboard,
   Lightbulb,
   ArrowRight,
+  MoreHorizontal,
 } from "lucide-react";
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { useConnections, Connection } from "../context/ConnectionsContext";
-import { useNewConnectionModal } from "../context/NewConnectionModalContext";
+import { useConnectionActions } from "../context/ConnectionActionsContext";
+import {
+  useConnectionMenu,
+  triggerProps,
+} from "../components/connection-menu/ConnectionMenu";
 import { getRecentConnectionIds } from "../services/connections";
 import styles from "./Welcome.module.css";
 
 export function Welcome() {
   const { connections, isLoading } = useConnections();
-  const { openNewConnectionModal } = useNewConnectionModal();
+  const { openNewConnection } = useConnectionActions();
+  const connectionMenu = useConnectionMenu();
   const [recentConnections, setRecentConnections] = useState<Connection[]>([]);
   const hasConnections = connections.length > 0;
 
@@ -144,12 +150,17 @@ export function Welcome() {
             </div>
             <div className={styles.connectionsList}>
               {recentConnections.map((conn) => (
-                <ConnectionCard key={conn.id} connection={conn} />
+                <ConnectionCard
+                  key={conn.id}
+                  connection={conn}
+                  menu={connectionMenu}
+                />
               ))}
+              {connectionMenu.element}
             </div>
             <button
               className={styles.newConnectionLink}
-              onClick={openNewConnectionModal}
+              onClick={openNewConnection}
             >
               <div className={styles.newConnectionCard}>
                 <div className={styles.newConnectionIcon}>
@@ -200,7 +211,7 @@ export function Welcome() {
 
 // First-time experience for new users
 function FirstTimeExperience() {
-  const { openNewConnectionModal } = useNewConnectionModal();
+  const { openNewConnection } = useConnectionActions();
 
   return (
     <div className={styles.page}>
@@ -233,7 +244,7 @@ function FirstTimeExperience() {
           <FeaturePill icon={<Terminal size={14} />} text="Raw SQL Access" />
         </div>
 
-        <Button size="lg" onClick={openNewConnectionModal}>
+        <Button size="lg" onClick={openNewConnection}>
           Create First Connection
         </Button>
 
@@ -243,25 +254,47 @@ function FirstTimeExperience() {
   );
 }
 
-function ConnectionCard({ connection }: { connection: Connection }) {
+function ConnectionCard({
+  connection,
+  menu,
+}: {
+  connection: Connection;
+  menu: ReturnType<typeof useConnectionMenu>;
+}) {
   return (
-    <Link
-      to={`/connection/${connection.id}`}
-      className={styles.connectionCardLink}
+    <div
+      className={styles.connectionCardRow}
+      data-menu-open={menu.menuFor === connection.id || undefined}
     >
-      <div className={styles.connectionCard}>
-        <div className={styles.connectionIcon}>
-          <Database size={18} />
+      <Link
+        to={`/connection/${connection.id}`}
+        className={styles.connectionCardLink}
+        onContextMenu={(e) => menu.openAtPointer(e, connection.id)}
+      >
+        <div className={styles.connectionCard}>
+          <div className={styles.connectionIcon}>
+            <Database size={18} />
+          </div>
+          <div className={styles.connectionInfo}>
+            <span className={styles.connectionName}>{connection.name}</span>
+            <span className={styles.connectionDetails}>
+              {connection.host}:{connection.port}/{connection.database}
+            </span>
+          </div>
+          <ArrowRight size={16} className={styles.arrowIcon} />
         </div>
-        <div className={styles.connectionInfo}>
-          <span className={styles.connectionName}>{connection.name}</span>
-          <span className={styles.connectionDetails}>
-            {connection.host}:{connection.port}/{connection.database}
-          </span>
-        </div>
-        <ArrowRight size={16} className={styles.arrowIcon} />
-      </div>
-    </Link>
+      </Link>
+      <button
+        {...triggerProps}
+        className={styles.cardMoreBtn}
+        onClick={(e) => menu.openFromButton(e, connection.id)}
+        title="Connection actions"
+        aria-label={`Actions for ${connection.name}`}
+        aria-haspopup="menu"
+      >
+        <MoreHorizontal size={16} />
+      </button>
+    </div>
   );
 }
 

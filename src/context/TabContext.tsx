@@ -3,6 +3,8 @@ import {
   useContext,
   useState,
   useCallback,
+  useEffect,
+  useRef,
   ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -117,6 +119,27 @@ export function TabProvider({ children }: TabProviderProps) {
     { id: "dashboard", type: "dashboard", title: "Overview" },
   ]);
   const [activeTabId, setActiveTabId] = useState<string | null>("dashboard");
+
+  // The provider lives as long as one connection's workspace. When it goes —
+  // switching to another connection, closing, or reconnecting after the
+  // settings changed — its tabs go with it and nothing will ever reattach to
+  // their sessions, so release them rather than leave them pinning server
+  // connections (and possibly open transactions).
+  const tabsRef = useRef(tabs);
+  useEffect(() => {
+    tabsRef.current = tabs;
+  }, [tabs]);
+  useEffect(
+    () => () => {
+      for (const tab of tabsRef.current) {
+        if (tab.type !== "sql") continue;
+        invoke("close_session", { sessionId: tab.id }).catch((e) =>
+          console.error("Failed to close SQL session:", e),
+        );
+      }
+    },
+    [],
+  );
 
   const generateId = () => crypto.randomUUID();
 

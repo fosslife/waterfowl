@@ -21,6 +21,20 @@ NULL vs empty string — Visual distinction (currently both show as empty or NUL
 
 Apply migration through rust
 
+~~Connection management — edit, duplicate and delete a saved connection without opening it~~
+Done: right-click or the "…" button on a connection in the sidebar or on the
+Welcome page. New, edit and duplicate share `ConnectionModal`; the old
+`/connection/edit/:id` page is gone. Saving new host/port/database/credentials
+for the open connection reconnects it. Connecting probes once with a 10s
+timeout instead of letting the pool retry for 30s and report `PoolTimedOut`.
+
+- **Passwords with `/`, `#`, `?` or `@` can't connect.** `to_connection_url`
+  in `types.rs` interpolates user and password into the URL unencoded. Build
+  `PgConnectOptions` field by field instead (sessions reuse the URL too).
+- **Switching connections leaves the previous pool open.** Only the Close
+  button and delete call `close_connection`; navigating to another connection
+  keeps the old pool alive until the app quits.
+
 ---
 
 ## Testing
@@ -63,7 +77,7 @@ order it has already cost us:
 
 ### 1. 🚨 Critical Performance Issues
 
-- **Index Bypass via Text Casting (CRITICAL):** In `drivers/postgres/mod.rs` (`get_filtered_table_data`), when translating frontend filters, the code does:
+- ~~**Index Bypass via Text Casting (CRITICAL):**~~ Fixed: comparison filters now cast the parameter (`col = $1::type`, see `pg_cast_type`); only the ILIKE operators still cast the column, which can't use a B-tree index anyway. Original note: In `drivers/postgres/mod.rs` (`get_filtered_table_data`), when translating frontend filters, the code does:
   `where_clauses.push(format!("{}::text = ${}", col_quoted, param_index));`
   By explicitly casting a Postgres column to text before the comparison, **you disable all B-tree indexes** on that column (like INT, UUID, Dates). Filtering an ID or date will force a slow full sequential scan of the entire table. _Fix: Instead of casting the column (`col::text = '1'`), you should cast the parameter to the column's type or let Postgres infer it._
 - **Slow `COUNT(*)` Pagination:** In `get_table_data` and `get_filtered_table_data`, you use `SELECT COUNT(*) FROM "schema"."table"` to get pagination totals. Because of PostgreSQL's MVCC, `COUNT(*)` requires a complete table scan and is notoriously sluggish on multi-million-row tables. _Fix: You should use `pg_class.reltuples` for estimating the count limits (which the AI brilliantly already did in `get_schema_objects`!), and only run `COUNT(_)` when specific filters are applied.\*

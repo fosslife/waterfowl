@@ -1,0 +1,455 @@
+import { useState, useEffect, useCallback } from "react";
+import { createPortal } from "react-dom";
+import { invoke } from "@tauri-apps/api/core";
+import {
+  Database,
+  Server,
+  Key,
+  Zap,
+  X,
+  Plus,
+  Pencil,
+  Copy,
+  Info,
+} from "lucide-react";
+import { Button } from "@components/ui/button/Button";
+import { Input } from "@components/ui/input/Input";
+import { FormSkeleton } from "@components/ui/skeleton/Skeleton";
+import { useConnections } from "@context/ConnectionsContext";
+import { useToast } from "@context/ToastContext";
+import {
+  saveConnection,
+  getConnection,
+  StoredConnection,
+} from "@services/connections";
+import styles from "./ConnectionModal.module.css";
+
+export type ConnectionModalMode =
+  | { kind: "new" }
+  | { kind: "edit"; id: string }
+  | { kind: "duplicate"; id: string };
+
+interface FormData {
+  name: string;
+  host: string;
+  port: string;
+  user: string;
+  password: string;
+  database: string;
+  driver: string;
+  default_schema: string;
+}
+
+const INITIAL_FORM_DATA: FormData = {
+  name: "My Postgres",
+  host: "localhost",
+  port: "5432",
+  user: "postgres",
+  password: "",
+  database: "postgres",
+  driver: "postgres",
+  default_schema: "public",
+};
+
+function fromStored(conn: StoredConnection): FormData {
+  return {
+    name: conn.name,
+    host: conn.host,
+    port: conn.port,
+    user: conn.username,
+    password: conn.password || "",
+    database: conn.database_name,
+    driver: conn.driver,
+    default_schema: conn.default_schema || "public",
+  };
+}
+
+/**
+ * Whether two configurations reach the server differently. The name and the
+ * default schema don't count: neither affects an established connection.
+ */
+function endpointChanged(a: FormData, b: FormData): boolean {
+  return (
+    a.host !== b.host ||
+    a.port !== b.port ||
+    a.user !== b.user ||
+    a.password !== b.password ||
+    a.database !== b.database ||
+    a.driver !== b.driver
+  );
+}
+
+const COPY: Record<
+  ConnectionModalMode["kind"],
+  { title: string; subtitle: string; submit: string; saved: string }
+> = {
+  new: {
+    title: "New Connection",
+    subtitle: "Configure a new PostgreSQL database connection",
+    submit: "Save Connection",
+    saved: "Connection saved",
+  },
+  edit: {
+    title: "Edit Connection",
+    subtitle: "Change how this connection reaches its database",
+    submit: "Save Changes",
+    saved: "Connection updated",
+  },
+  duplicate: {
+    title: "Duplicate Connection",
+    subtitle: "Save a copy of this connection under a new name",
+    submit: "Save Copy",
+    saved: "Connection duplicated",
+  },
+};
+
+const HEADER_ICON = {
+  new: Plus,
+  edit: Pencil,
+  duplicate: Copy,
+} as const;
+
+interface ConnectionModalProps {
+  /** What the modal is doing; `null` means it is closed. */
+  mode: ConnectionModalMode | null;
+  /**
+   * The connection being edited is open in the workspace right now, so
+   * changing how it reaches the server will reconnect it.
+   */
+  isOpenInWorkspace: boolean;
+  onClose: () => void;
+  /**
+   * Called after a successful save. `reconnect` is true when an existing
+   * connection's endpoint or credentials changed, so any live connection
+   * built from the old settings is now stale.
+   */
+  onSaved: (id: string, reconnect: boolean) => void;
+}
+
+export function ConnectionModal({
+  mode,
+  isOpenInWorkspace,
+  onClose,
+  onSaved,
+}: ConnectionModalProps) {
+  const { refreshConnections } = useConnections();
+  const toast = useToast();
+  const [formData, setFormData] = useState<FormData>({ ...INITIAL_FORM_DATA });
+  // The saved settings an edit started from, to tell whether saving changes
+  // anything a live connection depends on.
+  const [original, setOriginal] = useState<FormData | null>(null);
+  const [isFetching, setIsFetching] = useState(false);
+  const [isLoading, setIsLoading] = useState(false);
+  const [isTesting, setIsTesting] = useState(false);
+
+  const isOpen = mode !== null;
+  const kind = mode?.kind;
+  const sourceId = mode && mode.kind !== "new" ? mode.id : null;
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setIsLoading(false);
+    setIsTesting(false);
+    setOriginal(null);
+
+    if (!sourceId) {
+      setFormData({ ...INITIAL_FORM_DATA });
+      setIsFetching(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsFetching(true);
+    getConnection(sourceId)
+      .then((conn) => {
+        if (cancelled) return;
+        if (!conn) {
+          toast.error("That connection no longer exists");
+          onClose();
+          return;
+        }
+        const loaded = fromStored(conn);
+        if (kind === "duplicate") {
+          setFormData({ ...loaded, name: `${loaded.name} (copy)` });
+        } else {
+          setFormData(loaded);
+          setOriginal(loaded);
+        }
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        console.error("Failed to load connection:", e);
+        toast.error(`Failed to load connection: ${e}`);
+        onClose();
+      })
+      .finally(() => {
+        if (!cancelled) setIsFetching(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // toast and onClose are stable; reloading only when the target changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, kind, sourceId]);
+
+  const busy = isLoading || isTesting || isFetching;
+
+  const handleEscape = useCallback(
+    (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isLoading && !isTesting) onClose();
+    },
+    [onClose, isLoading, isTesting],
+  );
+
+  useEffect(() => {
+    if (!isOpen) return;
+    window.addEventListener("keydown", handleEscape);
+    return () => window.removeEventListener("keydown", handleEscape);
+  }, [isOpen, handleEscape]);
+
+  if (!mode) return null;
+
+  const copy = COPY[mode.kind];
+  const HeaderIcon = HEADER_ICON[mode.kind];
+
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setFormData((prev) => ({ ...prev, [e.target.id]: e.target.value }));
+  };
+
+  const handleTestConnection = async () => {
+    setIsTesting(true);
+    try {
+      await invoke("test_connection", {
+        connection: {
+          name: formData.name,
+          host: formData.host,
+          port: formData.port,
+          user: formData.user,
+          password: formData.password || null,
+          database: formData.database,
+          driver: formData.driver,
+          default_schema: formData.default_schema,
+        },
+      });
+      toast.success(
+        `Successfully connected to ${formData.host}:${formData.port}/${formData.database}`,
+      );
+    } catch (error: any) {
+      toast.error(`Connection failed: ${error}`);
+    } finally {
+      setIsTesting(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setIsLoading(true);
+    try {
+      const id = await saveConnection({
+        id: mode.kind === "edit" ? mode.id : undefined,
+        name: formData.name,
+        host: formData.host,
+        port: formData.port,
+        username: formData.user,
+        password: formData.password || null,
+        database_name: formData.database,
+        driver: formData.driver,
+        default_schema: formData.default_schema,
+      });
+      await refreshConnections();
+      toast.success(copy.saved);
+      onSaved(
+        id,
+        mode.kind === "edit" &&
+          original !== null &&
+          endpointChanged(original, formData),
+      );
+      onClose();
+    } catch (error: any) {
+      console.error("Failed to save connection:", error);
+      toast.error(`Failed to save connection: ${error}`);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  return createPortal(
+    <div
+      className={styles.overlay}
+      onClick={() => {
+        if (!isLoading && !isTesting) onClose();
+      }}
+    >
+      <div
+        className={styles.modal}
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-labelledby="connection-modal-title"
+      >
+        <div className={styles.header}>
+          <div className={styles.headerIcon}>
+            <HeaderIcon size={16} />
+          </div>
+          <div className={styles.titleGroup}>
+            <h2 id="connection-modal-title" className={styles.title}>
+              {copy.title}
+            </h2>
+            <p className={styles.subtitle}>{copy.subtitle}</p>
+          </div>
+          <button
+            className={styles.closeBtn}
+            onClick={onClose}
+            disabled={isLoading || isTesting}
+            title="Close"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className={styles.body}>
+          {isFetching ? (
+            <FormSkeleton fields={6} />
+          ) : (
+            <form
+              id="connection-form"
+              onSubmit={handleSubmit}
+              className={styles.form}
+            >
+              {mode.kind === "edit" && isOpenInWorkspace && (
+                <div className={styles.notice}>
+                  <Info size={14} className={styles.noticeIcon} />
+                  <span>
+                    This connection is open. Changing the host, port, database
+                    or credentials reconnects it when you save: open tabs close
+                    and any uncommitted transaction is rolled back.
+                  </span>
+                </div>
+              )}
+
+              <div className={styles.card}>
+                <div className={styles.cardHeader}>
+                  <div className={styles.cardIconWrapper}>
+                    <Database size={14} className={styles.cardIcon} />
+                  </div>
+                  <h3 className={styles.cardTitle}>General Info</h3>
+                </div>
+                <Input
+                  id="name"
+                  label="Connection Name (Alias)"
+                  placeholder="e.g. Production DB"
+                  value={formData.name}
+                  autoComplete="off"
+                  autoFocus
+                  onChange={handleChange}
+                />
+              </div>
+
+              <div className={styles.card}>
+                <div className={styles.cardHeader}>
+                  <div className={styles.cardIconWrapper}>
+                    <Server size={14} className={styles.cardIcon} />
+                  </div>
+                  <h3 className={styles.cardTitle}>Server Connection</h3>
+                </div>
+                <div className={styles.gridTwoThird}>
+                  <Input
+                    id="host"
+                    label="Host"
+                    placeholder="localhost"
+                    value={formData.host}
+                    onChange={handleChange}
+                  />
+                  <Input
+                    id="port"
+                    label="Port"
+                    placeholder="5432"
+                    value={formData.port}
+                    onChange={handleChange}
+                  />
+                </div>
+                <div className={styles.gridHalf}>
+                  <Input
+                    id="database"
+                    label="Database Name"
+                    placeholder="postgres"
+                    autoComplete="off"
+                    value={formData.database}
+                    onChange={handleChange}
+                  />
+                  <Input
+                    id="default_schema"
+                    label="Default Schema"
+                    placeholder="public"
+                    autoComplete="off"
+                    value={formData.default_schema}
+                    onChange={handleChange}
+                  />
+                </div>
+              </div>
+
+              <div className={styles.card}>
+                <div className={styles.cardHeader}>
+                  <div className={styles.cardIconWrapper}>
+                    <Key size={14} className={styles.cardIcon} />
+                  </div>
+                  <h3 className={styles.cardTitle}>Authentication</h3>
+                </div>
+                <div className={styles.gridHalf}>
+                  <Input
+                    id="user"
+                    label="User"
+                    placeholder="postgres"
+                    value={formData.user}
+                    onChange={handleChange}
+                  />
+                  <Input
+                    id="password"
+                    label="Password"
+                    type="password"
+                    placeholder="••••••••"
+                    value={formData.password}
+                    onChange={handleChange}
+                  />
+                </div>
+              </div>
+            </form>
+          )}
+        </div>
+
+        <div className={styles.footer}>
+          <Button
+            type="button"
+            variant="secondary"
+            onClick={handleTestConnection}
+            disabled={busy}
+            isLoading={isTesting}
+          >
+            <Zap size={14} />
+            Test Connection
+          </Button>
+          <div className={styles.actionGroup}>
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={onClose}
+              disabled={isLoading || isTesting}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              form="connection-form"
+              isLoading={isLoading}
+              disabled={isTesting || isFetching}
+            >
+              {copy.submit}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}

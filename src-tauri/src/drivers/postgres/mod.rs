@@ -39,10 +39,13 @@ impl PostgresDriver {
     pub async fn connect(config: &ConnectionConfig) -> Result<Self, String> {
         let url = config.to_connection_url();
 
+        probe(config, &url).await?;
+
+        // The probe has proven the server reachable and the credentials good,
+        // so the pool can open its connections as queries need them.
         let pool = PgPoolOptions::new()
             .max_connections(5)
-            .connect(&url)
-            .await
+            .connect_lazy(&url)
             .map_err(|e| e.to_string())?;
 
         Ok(Self { pool, url })
@@ -51,6 +54,34 @@ impl PostgresDriver {
     /// Create a session that runs statements on a dedicated connection.
     pub fn open_session(&self) -> PgSession {
         PgSession::new(self.url.clone())
+    }
+}
+
+/// How long to wait for a server to accept a connection before giving up.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Open one connection and close it again, to check a server is reachable and
+/// accepts the credentials.
+///
+/// This deliberately avoids `PgPoolOptions::connect`: the pool retries
+/// "connection refused" until its acquire deadline (30s by default) and then
+/// reports only `PoolTimedOut`, so a wrong port meant half a minute of waiting
+/// followed by a message that hid the cause. A single attempt fails fast with
+/// the real error, and the timeout bounds an unreachable host.
+async fn probe(config: &ConnectionConfig, url: &str) -> Result<(), String> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, sqlx::PgConnection::connect(url)).await {
+        Ok(Ok(conn)) => {
+            let _ = conn.close().await;
+            Ok(())
+        }
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!(
+            "Timed out after {}s connecting to {}:{}. Check the host and port, \
+             and that the server is reachable from this machine.",
+            CONNECT_TIMEOUT.as_secs(),
+            config.host,
+            config.port
+        )),
     }
 }
 
@@ -122,15 +153,7 @@ fn pg_cast_type(udt_name: &str) -> String {
 #[async_trait]
 impl DatabaseDriver for PostgresDriver {
     async fn test_connection(config: &ConnectionConfig) -> Result<String, String> {
-        let url = config.to_connection_url();
-
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        pool.close().await;
+        probe(config, &config.to_connection_url()).await?;
         Ok("Connection successful".to_string())
     }
 
@@ -1086,5 +1109,48 @@ impl DatabaseDriver for PostgresDriver {
 
     async fn close(&self) {
         self.pool.close().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn config_for_port(port: &str) -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "probe".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: port.to_string(),
+            user: "postgres".to_string(),
+            password: None,
+            database: "postgres".to_string(),
+            driver: "postgres".to_string(),
+            default_schema: "public".to_string(),
+        }
+    }
+
+    /// Nothing listens on port 1, so the OS refuses at once. Through the pool
+    /// that used to be retried for 30s and then surface as `PoolTimedOut`.
+    #[tokio::test]
+    async fn refused_port_fails_fast_with_the_real_error() {
+        let started = Instant::now();
+        let err = PostgresDriver::test_connection(&config_for_port("1"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(err.to_lowercase().contains("refused"), "got: {err}");
+
+        let err = PostgresDriver::connect(&config_for_port("1"))
+            .await
+            .err()
+            .expect("connect should fail");
+        assert!(err.to_lowercase().contains("refused"), "got: {err}");
     }
 }

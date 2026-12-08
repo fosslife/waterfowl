@@ -5,17 +5,23 @@ import {
   Circle,
   PanelLeftClose,
   PanelLeft,
+  MoreHorizontal,
 } from "lucide-react";
 import { NavLink, Outlet, useParams, useLocation } from "react-router-dom";
 import { useState, useEffect } from "react";
 import clsx from "clsx";
 import { useConnections } from "../context/ConnectionsContext";
-import { useNewConnectionModal } from "../context/NewConnectionModalContext";
+import { useConnectionActions } from "../context/ConnectionActionsContext";
+import {
+  useConnectionMenu,
+  triggerProps,
+} from "../components/connection-menu/ConnectionMenu";
 import styles from "./AppLayout.module.css";
 
 export function AppLayout() {
   const { connections } = useConnections();
-  const { openNewConnectionModal } = useNewConnectionModal();
+  const { openNewConnection } = useConnectionActions();
+  const connectionMenu = useConnectionMenu();
   const { id: activeConnectionId } = useParams();
   const location = useLocation();
 
@@ -68,7 +74,7 @@ export function AppLayout() {
 
           <button
             className={clsx(styles.navItem, styles.addNew)}
-            onClick={openNewConnectionModal}
+            onClick={openNewConnection}
             title="New Connection"
           >
             <Plus size={18} />
@@ -97,43 +103,62 @@ export function AppLayout() {
 
           <div className={styles.connectionsList}>
             {connections.map((conn) => (
-              <NavLink
-                key={conn.id}
-                to={`/connection/${conn.id}`}
-                className={({ isActive }) =>
-                  clsx(
-                    styles.navItem,
-                    styles.connectionItem,
-                    isActive && styles.active,
-                  )
-                }
-                title={
-                  isCollapsed
-                    ? `${conn.name} (${conn.host}:${conn.port})`
-                    : undefined
-                }
-              >
-                <div className={styles.connectionIcon}>
-                  <Database size={16} />
-                  <Circle
-                    size={6}
-                    className={clsx(
-                      styles.statusDot,
-                      activeConnectionId === conn.id && styles.statusConnected,
-                    )}
-                  />
-                </div>
-                {!isCollapsed && (
-                  <div className={styles.connectionInfo}>
-                    <span className={styles.connectionName}>{conn.name}</span>
-                    <span className={styles.connectionHost}>
-                      {conn.host}:{conn.port}
-                    </span>
+              <div key={conn.id} className={styles.connectionRow}>
+                <NavLink
+                  to={`/connection/${conn.id}`}
+                  onContextMenu={(e) =>
+                    connectionMenu.openAtPointer(e, conn.id)
+                  }
+                  className={({ isActive }) =>
+                    clsx(
+                      styles.navItem,
+                      styles.connectionItem,
+                      isActive && styles.active,
+                    )
+                  }
+                  title={
+                    isCollapsed
+                      ? `${conn.name} (${conn.host}:${conn.port})`
+                      : undefined
+                  }
+                >
+                  <div className={styles.connectionIcon}>
+                    <Database size={16} />
+                    <Circle
+                      size={6}
+                      className={clsx(
+                        styles.statusDot,
+                        activeConnectionId === conn.id &&
+                          styles.statusConnected,
+                      )}
+                    />
                   </div>
+                  {!isCollapsed && (
+                    <div className={styles.connectionInfo}>
+                      <span className={styles.connectionName}>{conn.name}</span>
+                      <span className={styles.connectionHost}>
+                        {conn.host}:{conn.port}
+                      </span>
+                    </div>
+                  )}
+                </NavLink>
+                {!isCollapsed && (
+                  <button
+                    {...triggerProps}
+                    className={styles.moreBtn}
+                    data-open={connectionMenu.menuFor === conn.id || undefined}
+                    onClick={(e) => connectionMenu.openFromButton(e, conn.id)}
+                    title="Connection actions"
+                    aria-label={`Actions for ${conn.name}`}
+                    aria-haspopup="menu"
+                  >
+                    <MoreHorizontal size={14} />
+                  </button>
                 )}
-              </NavLink>
+              </div>
             ))}
           </div>
+          {connectionMenu.element}
         </nav>
 
         <div className={styles.footer}>
