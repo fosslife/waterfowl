@@ -16,15 +16,23 @@ import {
   Minus,
 } from "lucide-react";
 import {
-  useReactTable,
-  getCoreRowModel,
-  getSortedRowModel,
+  useTable,
+  tableFeatures,
+  columnOrderingFeature,
+  columnPinningFeature,
+  columnVisibilityFeature,
+  rowSortingFeature,
+  createSortedRowModel,
+  sortFn_alphanumeric,
+  sortFn_basic,
+  sortFn_datetime,
+  sortFn_text,
   flexRender,
   type ColumnDef,
   type SortingState,
   type ColumnSizingState,
-  type VisibilityState,
-  type ColumnPinningState,
+  type ColumnPinningState as TablePinningState,
+  type Updater,
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import styles from "./DataTable.module.css";
@@ -59,6 +67,35 @@ import {
   type ExportDialogSource,
 } from "@components/export/ExportDialog";
 import { Download, RefreshCw, RotateCcw } from "lucide-react";
+
+// TanStack Table features the grid uses. Column sizing and resizing are
+// deliberately absent: widths live in our own state and CSS variables (see the
+// resize handler), so TanStack never needs to know about them.
+//
+// `sortFns` holds every function the 'auto' sort can pick from a column's
+// values; v9 only resolves registered names.
+const tableFeatureSet = tableFeatures({
+  columnOrderingFeature,
+  columnPinningFeature,
+  columnVisibilityFeature,
+  rowSortingFeature,
+  sortedRowModel: createSortedRowModel(),
+  sortFns: {
+    alphanumeric: sortFn_alphanumeric,
+    basic: sortFn_basic,
+    datetime: sortFn_datetime,
+    text: sortFn_text,
+  },
+});
+
+type GridRow = Record<string, any>;
+
+/** Apply a TanStack updater (value or function) to the previous value. */
+function applyUpdater<T>(updater: Updater<T>, prev: T): T {
+  return typeof updater === "function"
+    ? (updater as (old: T) => T)(prev)
+    : updater;
+}
 
 export interface PaginationState {
   page: number;
@@ -326,7 +363,7 @@ export function DataTable({
   }, [columnInfo]);
 
   // Generate columns dynamically - use columnInfo order if available (pre-sorted by ordinal_position)
-  const columns = useMemo<ColumnDef<Record<string, any>>[]>(() => {
+  const columns = useMemo<ColumnDef<typeof tableFeatureSet, GridRow>[]>(() => {
     // Prefer columnInfo if available
     if (columnInfo && columnInfo.length > 0) {
       const keys = columnInfo.map((col) => col.name);
@@ -339,9 +376,6 @@ export function DataTable({
             const value = getValue();
             return formatValue(value);
           },
-          size: 150, // Default column width
-          minSize: 50,
-          maxSize: 500,
           meta: { type: type || "unknown" }, // Pass original PG type down
         };
       });
@@ -360,9 +394,6 @@ export function DataTable({
           const value = getValue();
           return formatValue(value);
         },
-        size: 150, // Default column width
-        minSize: 50,
-        maxSize: 500,
         meta: { type }, // Store inferred type in meta
       };
     });
@@ -399,50 +430,45 @@ export function DataTable({
     return [...left, ...center, ...right];
   }, [orderedColumnIds, columnVisibility, columnPinning]);
 
+  // TanStack v9 names pinned regions logically (start/end); our persisted
+  // state keeps left/right, so translate at the boundary. Memoized so the
+  // table sees a stable object between renders.
+  const tablePinning = useMemo<TablePinningState>(
+    () => ({ start: columnPinning.left, end: columnPinning.right }),
+    [columnPinning],
+  );
+
   // Live column-resize is handled by us via CSS variables (see resize handler
-  // below). TanStack's built-in resize is disabled because it routes every
-  // mousemove through React state, which re-renders all visible rows.
-  const table = useReactTable({
+  // below), so TanStack's sizing/resizing features are not registered: its
+  // resize routes every mousemove through React state, which re-renders all
+  // visible rows.
+  const table = useTable({
+    features: tableFeatureSet,
     data,
     columns,
     state: {
       sorting,
-      columnSizing,
-      columnVisibility: columnVisibility as VisibilityState,
-      columnPinning: columnPinning as ColumnPinningState,
+      columnVisibility,
+      columnPinning: tablePinning,
       columnOrder,
     },
     onSortingChange: setSorting,
     onColumnOrderChange: (updater) => {
-      setColumnOrder((prev) =>
-        typeof updater === "function" ? updater(prev) : updater,
-      );
+      setColumnOrder((prev) => applyUpdater(updater, prev));
     },
-    onColumnSizingChange: setColumnSizing,
     onColumnVisibilityChange: (updater) => {
-      setColumnVisibility((prev) =>
-        typeof updater === "function"
-          ? (updater as (old: VisibilityState) => VisibilityState)(
-              prev as VisibilityState,
-            )
-          : updater,
-      );
+      setColumnVisibility((prev) => applyUpdater(updater, prev));
     },
     onColumnPinningChange: (updater) => {
       setColumnPinning((prev) => {
-        const next =
-          typeof updater === "function"
-            ? (updater as (old: ColumnPinningState) => ColumnPinningState)(
-                prev as ColumnPinningState,
-              )
-            : updater;
-        return { left: next.left ?? [], right: next.right ?? [] };
+        const next = applyUpdater(updater, {
+          start: prev.left,
+          end: prev.right,
+        });
+        return { left: next.start ?? [], right: next.end ?? [] };
       });
     },
     enableColumnPinning: true,
-    enableColumnResizing: false,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
   });
 
   const { rows } = table.getRowModel();
@@ -870,8 +896,7 @@ export function DataTable({
                   {headerGroup.headers.map((header, headerIdx) => {
                     const sortDirection = header.column.getIsSorted();
                     const columnMeta = header.column.columnDef.meta as
-                      | { type: string }
-                      | undefined;
+                      { type: string } | undefined;
                     const isNumericType = isNumericColumn(columnMeta?.type);
                     const colId = header.column.id;
 
@@ -926,8 +951,7 @@ export function DataTable({
                   <th className={filterStyles.filterRowPlaceholder} />
                   {table.getHeaderGroups()[0]?.headers.map((header) => {
                     const columnMeta = header.column.columnDef.meta as
-                      | { type: string }
-                      | undefined;
+                      { type: string } | undefined;
                     const pgType = columnMeta?.type ?? "unknown";
                     const colId = (
                       header.column.columnDef as { accessorKey: string }

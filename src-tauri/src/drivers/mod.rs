@@ -17,8 +17,8 @@ use crate::types::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Trait that all database drivers must implement.
 ///

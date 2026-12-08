@@ -3,7 +3,7 @@
 //! This module handles converting PostgreSQL column values to JSON-compatible types
 //! for display in the frontend. It supports all common PostgreSQL data types.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use sqlx::postgres::{PgRow, PgValueFormat};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
@@ -569,8 +569,8 @@ fn format_pg_range_decimal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::postgres::PgPoolOptions;
     use sqlx::PgPool;
+    use sqlx::postgres::PgPoolOptions;
 
     /// Matches the credentials in `dev/compose.yaml` and `dev/seed.ts`.
     const DEV_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/waterfowl_test";

@@ -79,8 +79,8 @@ mod tests {
     use crate::drivers::postgres::PostgresDriver;
     use crate::types::ConnectionConfig;
     use serde_json::json;
-    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     /// Matches `dev/compose.yaml` and `dev/seed.ts`.
     fn dev_config() -> ConnectionConfig {

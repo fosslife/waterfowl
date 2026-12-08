@@ -9,10 +9,10 @@ use futures::TryStreamExt;
 use serde_json::Value;
 use sqlx::{AssertSqlSafe, Row};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{pg_cast_target, PostgresDriver};
+use super::{PostgresDriver, pg_cast_target};
 use crate::drivers::postgres::decode::decode_pg_row_values;
 use crate::sql::{qualified, quote_ident};
 use crate::types::{ColumnFilter, ColumnInfo, FilterOperator};
