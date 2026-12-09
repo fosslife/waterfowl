@@ -13,7 +13,7 @@ pub use postgres::StreamProgress;
 
 use crate::types::{
     ColumnFilter, ColumnInfo, ConnectionConfig, DatabaseInfo, EnumValues, FunctionInfo,
-    PaginatedTableData, QueryResult, SchemaObjects, SequenceInfo, TableStructure,
+    PaginatedTableData, QueryResult, SchemaObjects, SequenceInfo, SessionActivity, TableStructure,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -137,6 +137,13 @@ impl DriverSession {
     pub async fn close(&self) {
         match self {
             DriverSession::Postgres(session) => session.close().await,
+        }
+    }
+
+    /// Whether closing the session now would lose anything.
+    pub async fn activity(&self) -> SessionActivity {
+        match self {
+            DriverSession::Postgres(session) => session.activity().await,
         }
     }
 }

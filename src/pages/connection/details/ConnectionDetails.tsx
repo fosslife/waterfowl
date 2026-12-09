@@ -1,5 +1,5 @@
-import { useParams, useNavigate } from "react-router-dom";
-import { useEffect, useState } from "react";
+import { useParams } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Trash2,
@@ -18,7 +18,17 @@ import { SqlEditorTab } from "@components/SqlEditorTab";
 import { useConnections } from "@context/ConnectionsContext";
 import { useConnectionActions } from "@context/ConnectionActionsContext";
 import { useToast } from "@context/ToastContext";
+import { useWorkspaceLeave } from "@context/WorkspaceLeaveContext";
+import {
+  useReportWorkspace,
+  WorkspaceStatus,
+} from "../../../layouts/AppLayout";
 import { recordConnectionUsage, getConnection } from "@services/connections";
+import {
+  closeLive,
+  establishLive,
+  sessionsWithOpenWork,
+} from "@services/liveConnection";
 import {
   TabProvider,
   useTabs,
@@ -39,8 +49,8 @@ import { SequencePanel } from "./SequencePanel";
 // Inner component that uses tab context
 function ConnectionWorkspace() {
   const { id } = useParams();
-  const navigate = useNavigate();
   const { connections } = useConnections();
+  const { leaveTo, registerOpenWorkCheck } = useWorkspaceLeave();
   const { openEditConnection, requestDeleteConnection } =
     useConnectionActions();
   const toast = useToast();
@@ -66,16 +76,23 @@ function ConnectionWorkspace() {
 
   // UI state
   const [error, setError] = useState<string | null>(null);
+  const [status, setStatus] = useState<WorkspaceStatus["state"]>("connecting");
   const [isRetrying, setIsRetrying] = useState(false);
 
   const connection = connections.find((c) => c.id === id);
   const activeTab = getActiveTab();
 
-  const initConnection = async () => {
+  /**
+   * `isCancelled` turns true once this workspace has let go of the
+   * connection; a run that outlived it must not write its results (or the
+   * error from finding the connection closed) over the current one's.
+   */
+  const initConnection = async (isCancelled: () => boolean = () => false) => {
     if (!id) return;
     setIsSchemaLoading(true);
     setIsDbInfoLoading(true);
     setError(null);
+    setStatus("connecting");
 
     try {
       // Fetch full connection config from SQLite (includes password)
@@ -84,26 +101,14 @@ function ConnectionWorkspace() {
         throw new Error("Connection not found");
       }
 
-      // Convert to Rust-expected format and establish connection
-      await invoke("establish_connection", {
-        id,
-        connection: {
-          id: connConfig.id,
-          name: connConfig.name,
-          host: connConfig.host,
-          port: connConfig.port,
-          user: connConfig.username,
-          password: connConfig.password,
-          database: connConfig.database_name,
-          driver: connConfig.driver,
-          default_schema: connConfig.default_schema,
-        },
-      });
+      await establishLive(id, connConfig);
+      if (isCancelled()) return;
 
       // Track this connection as recently used
       recordConnectionUsage(id).catch(console.error);
 
       const schemasData = await invoke<string[]>("get_schemas", { id });
+      if (isCancelled()) return;
       setSchemas(schemasData);
 
       const initialSchema = connConfig.default_schema || "public";
@@ -119,13 +124,18 @@ function ConnectionWorkspace() {
         }),
         invoke<DatabaseInfo>("get_database_info", { id, schema: validSchema }),
       ]);
+      if (isCancelled()) return;
 
       setSchemaObjects(schemaData);
       setDbInfo(dbInfoData);
+      setStatus("connected");
     } catch (e: any) {
+      if (isCancelled()) return;
       console.error(e);
       setError(e.toString());
+      setStatus("failed");
     } finally {
+      if (isCancelled()) return;
       setIsSchemaLoading(false);
       setIsDbInfoLoading(false);
       setIsRetrying(false);
@@ -175,9 +185,45 @@ function ConnectionWorkspace() {
     }
   };
 
+  // The workspace owns the live connection: it connects on mount and closes
+  // on unmount, so switching to another connection (or home) never leaves
+  // the previous pool open. Its SQL tabs' sessions close with it.
   useEffect(() => {
-    initConnection();
+    if (!id) return;
+    let cancelled = false;
+    initConnection(() => cancelled);
+    return () => {
+      cancelled = true;
+      closeLive(id);
+    };
   }, [id]);
+
+  // The sidebar collapses for a connected workspace and opens back up for a
+  // failed one, and its status dot follows.
+  const reportWorkspace = useReportWorkspace();
+  useEffect(() => {
+    if (id) reportWorkspace({ connectionId: id, state: status });
+  }, [id, status, reportWorkspace]);
+  useEffect(() => () => reportWorkspace(null), [reportWorkspace]);
+
+  // Closing rolls back open transactions, so tell the sidebar and the Close
+  // button what leaving would cost, by tab title.
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  useEffect(() => {
+    if (!id) return;
+    return registerOpenWorkCheck(async () => {
+      const work = await sessionsWithOpenWork(id);
+      return work.map(({ session_id, activity }) => {
+        const title =
+          tabsRef.current.find((t) => t.id === session_id)?.title ??
+          "A SQL tab";
+        return activity === "running"
+          ? `"${title}" is still running a statement.`
+          : `"${title}" has an open transaction.`;
+      });
+    });
+  }, [id, registerOpenWorkCheck]);
 
   const handleSelectItem = (type: string, name: string) => {
     if (type === "tables") {
@@ -219,15 +265,8 @@ function ConnectionWorkspace() {
     });
   };
 
-  const handleCloseConnection = async () => {
-    try {
-      await invoke("close_connection", { id });
-      navigate("/");
-    } catch (e: any) {
-      console.error(e);
-      navigate("/");
-    }
-  };
+  // Unmounting the workspace is what closes the connection.
+  const handleCloseConnection = () => leaveTo("/");
 
   const handleEdit = () => openEditConnection(id!);
   const handleDelete = () => requestDeleteConnection(id!);

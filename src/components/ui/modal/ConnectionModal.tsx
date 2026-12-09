@@ -11,6 +11,7 @@ import {
   Pencil,
   Copy,
   Info,
+  AlertTriangle,
 } from "lucide-react";
 import { Button } from "@components/ui/button/Button";
 import { Input } from "@components/ui/input/Input";
@@ -117,6 +118,11 @@ interface ConnectionModalProps {
    * changing how it reaches the server will reconnect it.
    */
   isOpenInWorkspace: boolean;
+  /**
+   * What closing the open workspace's connection would roll back. Asked
+   * before a save that would reconnect it.
+   */
+  findOpenWork: () => Promise<string[]>;
   onClose: () => void;
   /**
    * Called after a successful save. `reconnect` is true when an existing
@@ -129,6 +135,7 @@ interface ConnectionModalProps {
 export function ConnectionModal({
   mode,
   isOpenInWorkspace,
+  findOpenWork,
   onClose,
   onSaved,
 }: ConnectionModalProps) {
@@ -141,6 +148,11 @@ export function ConnectionModal({
   const [isFetching, setIsFetching] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
+  // Set when saving would reconnect the open workspace and roll back the
+  // work listed. The next save goes ahead; changing the form asks again.
+  const [reconnectWarning, setReconnectWarning] = useState<string[] | null>(
+    null,
+  );
 
   const isOpen = mode !== null;
   const kind = mode?.kind;
@@ -151,6 +163,7 @@ export function ConnectionModal({
     setIsLoading(false);
     setIsTesting(false);
     setOriginal(null);
+    setReconnectWarning(null);
 
     if (!sourceId) {
       setFormData({ ...INITIAL_FORM_DATA });
@@ -215,6 +228,7 @@ export function ConnectionModal({
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     setFormData((prev) => ({ ...prev, [e.target.id]: e.target.value }));
+    setReconnectWarning(null);
   };
 
   const handleTestConnection = async () => {
@@ -246,7 +260,18 @@ export function ConnectionModal({
     e.preventDefault();
     if (busy) return;
     setIsLoading(true);
+    const reconnect =
+      mode.kind === "edit" &&
+      original !== null &&
+      endpointChanged(original, formData);
     try {
+      if (reconnect && isOpenInWorkspace && reconnectWarning === null) {
+        const openWork = await findOpenWork();
+        if (openWork.length > 0) {
+          setReconnectWarning(openWork);
+          return;
+        }
+      }
       const id = await saveConnection({
         id: mode.kind === "edit" ? mode.id : undefined,
         name: formData.name,
@@ -260,12 +285,7 @@ export function ConnectionModal({
       });
       await refreshConnections();
       toast.success(copy.saved);
-      onSaved(
-        id,
-        mode.kind === "edit" &&
-          original !== null &&
-          endpointChanged(original, formData),
-      );
+      onSaved(id, reconnect);
       onClose();
     } catch (error: any) {
       console.error("Failed to save connection:", error);
@@ -317,15 +337,26 @@ export function ConnectionModal({
               onSubmit={handleSubmit}
               className={styles.form}
             >
-              {mode.kind === "edit" && isOpenInWorkspace && (
-                <div className={styles.notice}>
-                  <Info size={14} className={styles.noticeIcon} />
+              {reconnectWarning ? (
+                <div className={styles.notice} data-variant="warning">
+                  <AlertTriangle size={14} className={styles.noticeIcon} />
                   <span>
-                    This connection is open. Changing the host, port, database
-                    or credentials reconnects it when you save: open tabs close
-                    and any uncommitted transaction is rolled back.
+                    {reconnectWarning.join(" ")} Saving reconnects with the new
+                    settings, which rolls back any open transaction.
                   </span>
                 </div>
+              ) : (
+                mode.kind === "edit" &&
+                isOpenInWorkspace && (
+                  <div className={styles.notice}>
+                    <Info size={14} className={styles.noticeIcon} />
+                    <span>
+                      This connection is open. Changing the host, port, database
+                      or credentials reconnects it when you save: open tabs
+                      close and any uncommitted transaction is rolled back.
+                    </span>
+                  </div>
+                )
               )}
 
               <div className={styles.card}>
@@ -444,7 +475,7 @@ export function ConnectionModal({
               isLoading={isLoading}
               disabled={isTesting || isFetching}
             >
-              {copy.submit}
+              {reconnectWarning ? "Save and reconnect" : copy.submit}
             </Button>
           </div>
         </div>

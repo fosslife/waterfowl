@@ -204,3 +204,17 @@
   margin-top: 2px;
   color: var(--color-accent-primary);
 }
+
+.notice[data-variant="warning"] {
+  border-color: color-mix(
+    in srgb,
+    var(--color-accent-tertiary) 40%,
+    transparent
+  );
+  background: color-mix(in srgb, var(--color-accent-tertiary) 10%, transparent);
+  color: var(--color-text-primary);
+}
+
+.notice[data-variant="warning"] .noticeIcon {
+  color: var(--color-accent-tertiary);
+}

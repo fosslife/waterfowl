@@ -43,6 +43,7 @@ pub fn run() {
             commands::test_connection,
             commands::establish_connection,
             commands::close_connection,
+            commands::sessions_with_open_work,
             // Query commands
             commands::get_schemas,
             commands::get_tables,

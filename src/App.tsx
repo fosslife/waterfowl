@@ -8,6 +8,7 @@ import {
   ConnectionActionsProvider,
   useConnectionActions,
 } from "./context/ConnectionActionsContext";
+import { WorkspaceLeaveProvider } from "./context/WorkspaceLeaveContext";
 
 /**
  * One workspace per connection. Keying on the id means switching connections
@@ -26,14 +27,16 @@ function App() {
     <ToastProvider>
       <ConnectionsProvider>
         <BrowserRouter>
-          <ConnectionActionsProvider>
-            <Routes>
-              <Route element={<AppLayout />}>
-                <Route path="/" element={<Welcome />} />
-                <Route path="/connection/:id" element={<ConnectionRoute />} />
-              </Route>
-            </Routes>
-          </ConnectionActionsProvider>
+          <WorkspaceLeaveProvider>
+            <ConnectionActionsProvider>
+              <Routes>
+                <Route element={<AppLayout />}>
+                  <Route path="/" element={<Welcome />} />
+                  <Route path="/connection/:id" element={<ConnectionRoute />} />
+                </Route>
+              </Routes>
+            </ConnectionActionsProvider>
+          </WorkspaceLeaveProvider>
         </BrowserRouter>
       </ConnectionsProvider>
     </ToastProvider>

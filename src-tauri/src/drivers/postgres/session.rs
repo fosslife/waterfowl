@@ -19,7 +19,7 @@ use sqlx::{ConnectOptions, Connection};
 use std::sync::Arc;
 
 use super::exec;
-use crate::types::QueryResult;
+use crate::types::{QueryResult, SessionActivity};
 
 /// A database session bound to one editor tab. Cheap to clone — clones share
 /// the same underlying connection.
@@ -87,10 +87,118 @@ impl PgSession {
         Ok((outcome.result, false))
     }
 
+    /// Whether closing this session now would lose anything. Never connects:
+    /// a session that hasn't run a statement yet has nothing to lose.
+    ///
+    /// sqlx tracks the server's transaction status but keeps it private, and
+    /// its public `is_in_transaction` only counts transactions sqlx began
+    /// itself, never a `BEGIN` typed into the editor. So ask the server.
+    /// `transaction_timestamp()` is when the current transaction started and
+    /// `statement_timestamp()` when the current statement arrived; they are
+    /// equal only on a transaction's first statement, which is what the probe
+    /// is when no transaction is open. It goes over the simple query protocol
+    /// because the extended one restamps the statement on each of its
+    /// messages, which would make even an implicit transaction look old.
+    pub async fn activity(&self) -> SessionActivity {
+        let Some(mut guard) = self.conn.try_lock() else {
+            return SessionActivity::Running;
+        };
+        let Some(conn) = guard.as_mut() else {
+            return SessionActivity::Idle;
+        };
+        let probe = sqlx::raw_sql("SELECT 1 WHERE transaction_timestamp() <> statement_timestamp()")
+            .fetch_optional(&mut *conn)
+            .await;
+        match probe {
+            Ok(Some(_)) => SessionActivity::InTransaction,
+            Ok(None) => SessionActivity::Idle,
+            // in_failed_sql_transaction: the probe can't run inside an aborted
+            // transaction, which is itself the answer.
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("25P02") => {
+                SessionActivity::InTransaction
+            }
+            // A dead connection has already lost whatever it held.
+            Err(_) => SessionActivity::Idle,
+        }
+    }
+
     /// Close the session's connection. Rolls back any open transaction.
     pub async fn close(&self) {
         if let Some(conn) = self.conn.lock().await.take() {
             let _ = conn.close().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Matches the credentials in `dev/compose.yaml` and `dev/seed.ts`.
+    const DEV_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/waterfowl_test";
+
+    /// A session on the seeded dev database, or `None` (and the test passes)
+    /// when it isn't up.
+    async fn dev_session() -> Option<PgSession> {
+        let session = PgSession::new(DEV_DATABASE_URL.to_string());
+        match session.execute_query("SELECT 1").await {
+            Ok(_) => Some(session),
+            Err(e) => {
+                eprintln!("skipping: dev database unreachable ({e})");
+                None
+            }
+        }
+    }
+
+    async fn run(session: &PgSession, sql: &str) {
+        session.execute_query(sql).await.expect(sql);
+    }
+
+    #[tokio::test]
+    async fn unused_session_is_idle_without_connecting() {
+        // Unroutable: if `activity` tried to connect, this would hang or fail.
+        let session = PgSession::new("postgresql://nobody@192.0.2.1:5432/none".to_string());
+        assert_eq!(session.activity().await, SessionActivity::Idle);
+    }
+
+    /// The probe compares two timestamps, so a false positive would be a
+    /// timing accident: run it enough times outside a transaction to catch one.
+    #[tokio::test]
+    async fn activity_tracks_typed_transactions() {
+        let Some(session) = dev_session().await else { return };
+
+        for _ in 0..200 {
+            assert_eq!(session.activity().await, SessionActivity::Idle);
+        }
+
+        run(&session, "BEGIN").await;
+        assert_eq!(session.activity().await, SessionActivity::InTransaction);
+        run(&session, "SELECT 1").await;
+        assert_eq!(session.activity().await, SessionActivity::InTransaction);
+        run(&session, "COMMIT").await;
+        assert_eq!(session.activity().await, SessionActivity::Idle);
+
+        // A failed transaction still needs a ROLLBACK, and closing is that.
+        run(&session, "BEGIN").await;
+        assert!(session.execute_query("SELECT 1/0").await.is_err());
+        assert_eq!(session.activity().await, SessionActivity::InTransaction);
+        run(&session, "ROLLBACK").await;
+        assert_eq!(session.activity().await, SessionActivity::Idle);
+
+        // Probing must not have disturbed the session for the next statement.
+        run(&session, "SELECT 1").await;
+    }
+
+    #[tokio::test]
+    async fn running_statement_reports_running() {
+        let Some(session) = dev_session().await else { return };
+
+        let busy = session.clone();
+        let sleeper = tokio::spawn(async move { busy.execute_query("SELECT pg_sleep(1)").await });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(session.activity().await, SessionActivity::Running);
+        sleeper.await.unwrap().expect("pg_sleep");
+        assert_eq!(session.activity().await, SessionActivity::Idle);
     }
 }

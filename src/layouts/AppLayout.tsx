@@ -7,38 +7,68 @@ import {
   PanelLeft,
   MoreHorizontal,
 } from "lucide-react";
-import { NavLink, Outlet, useParams, useLocation } from "react-router-dom";
+import { NavLink, Outlet, useOutletContext } from "react-router-dom";
 import { useState, useEffect } from "react";
 import clsx from "clsx";
 import { useConnections } from "../context/ConnectionsContext";
 import { useConnectionActions } from "../context/ConnectionActionsContext";
+import { useWorkspaceLeave } from "../context/WorkspaceLeaveContext";
 import {
   useConnectionMenu,
   triggerProps,
 } from "../components/connection-menu/ConnectionMenu";
 import styles from "./AppLayout.module.css";
 
+/** How the open connection workspace is doing. */
+export interface WorkspaceStatus {
+  connectionId: string;
+  state: "connecting" | "connected" | "failed";
+}
+
+interface LayoutOutletContext {
+  reportWorkspace: (status: WorkspaceStatus | null) => void;
+}
+
+/**
+ * For the connection workspace: tell the layout how the connection is doing,
+ * or `null` when the workspace goes away. A no-op outside the layout.
+ */
+export function useReportWorkspace() {
+  return (
+    useOutletContext<LayoutOutletContext | undefined>()?.reportWorkspace ??
+    (() => {})
+  );
+}
+
 export function AppLayout() {
   const { connections } = useConnections();
   const { openNewConnection } = useConnectionActions();
+  const { leaveTo } = useWorkspaceLeave();
   const connectionMenu = useConnectionMenu();
-  const { id: activeConnectionId } = useParams();
-  const location = useLocation();
+  const [workspace, setWorkspace] = useState<WorkspaceStatus | null>(null);
 
-  const isInConnection = location.pathname.startsWith("/connection/");
+  // Leaving a connection closes it, which may roll back a transaction, so
+  // links out of a workspace go through leaveTo instead of navigating.
+  const guardedClick = (to: string) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    leaveTo(to);
+  };
   const [isCollapsed, setIsCollapsed] = useState(false);
 
+  // Make room for a workspace once it has connected, not on entering the
+  // route: a connection that failed shows only an error card, and the way
+  // out of it is another connection in this list, so open the list back up.
+  const workspaceState = workspace?.state;
   useEffect(() => {
-    if (isInConnection) {
-      setIsCollapsed(true);
-    }
-  }, [isInConnection]);
+    if (workspaceState === "connected") setIsCollapsed(true);
+    if (workspaceState === "failed") setIsCollapsed(false);
+  }, [workspaceState]);
 
   return (
     <div className={styles.layout}>
       <aside className={clsx(styles.sidebar, isCollapsed && styles.collapsed)}>
         <div className={styles.brand}>
-          <NavLink to="/" className={styles.logo}>
+          <NavLink to="/" className={styles.logo} onClick={guardedClick("/")}>
             <span className={styles.logoText}>WF</span>
             <div className={styles.logoPulse} />
           </NavLink>
@@ -106,6 +136,7 @@ export function AppLayout() {
               <div key={conn.id} className={styles.connectionRow}>
                 <NavLink
                   to={`/connection/${conn.id}`}
+                  onClick={guardedClick(`/connection/${conn.id}`)}
                   onContextMenu={(e) =>
                     connectionMenu.openAtPointer(e, conn.id)
                   }
@@ -128,8 +159,12 @@ export function AppLayout() {
                       size={6}
                       className={clsx(
                         styles.statusDot,
-                        activeConnectionId === conn.id &&
+                        workspace?.connectionId === conn.id &&
+                          workspace.state === "connected" &&
                           styles.statusConnected,
+                        workspace?.connectionId === conn.id &&
+                          workspace.state === "failed" &&
+                          styles.statusFailed,
                       )}
                     />
                   </div>
@@ -176,7 +211,11 @@ export function AppLayout() {
           isCollapsed && styles.contentWithCollapsedSidebar,
         )}
       >
-        <Outlet />
+        <Outlet
+          context={
+            { reportWorkspace: setWorkspace } satisfies LayoutOutletContext
+          }
+        />
       </main>
     </div>
   );

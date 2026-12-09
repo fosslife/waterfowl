@@ -1,3 +1,34 @@
+## Start here
+
+Open work, roughly in the order worth picking up. Everything struck through
+further down is done; the notes there say where it lives.
+
+1. **Global search (Ctrl+F) within results** — frontend only, current page.
+2. **13 types render as hex dumps** — one decoder per type, driven by the
+   pinned list in `decodes_every_showcase_type` (details under section 2).
+3. **Component test setup** (jsdom + Testing Library) — see Testing below.
+4. **Footer aggregates, date formatting, empty-string marker, dragging column
+   headers, multi-column FK navigation** — nice to have.
+5. **Paging SQL editor results past the row cap** — large. `exec.rs` stops at
+   `MAX_QUERY_ROWS` (10k) and sets `truncated`; real paging needs a
+   server-side cursor held on the editor session.
+6. **"Apply migration through rust"** — unclear what this means; ask before
+   starting.
+
+### Dev environment
+
+- Dev database: `docker compose -f dev/compose.yaml up -d && pnpm seed`. This
+  machine runs OrbStack (docker), not podman as `dev/compose.yaml`'s comments
+  say; OrbStack has to be running first.
+- Rust tests that need the database **pass silently when it's down** — they
+  print `skipping: dev database unreachable` and return, and cargo captures
+  that output. Run `cargo test -- --nocapture | grep skipping` to be sure
+  they actually ran.
+- Seeded tables with foreign keys (`user_id → users`, `category_id →
+  categories`, …) are handy for trying FK navigation.
+
+---
+
 ~~Cell selection & copy — Click a cell to select, Ctrl+C to copy value~~
 ~~Row selection — bulk export~~ (export dialog has a selection scope)
 ~~Context menu — Right-click for Copy, Copy Row, Copy as INSERT, etc.~~
@@ -10,7 +41,7 @@ Global search — Ctrl+F style find within results
 ~~Column visibility toggle — Hide columns you don't need~~
 ~~Inline editing — Double-click to edit cell values~~
 ~~Export options — CSV, JSON, SQL INSERT statements~~
-Server-side pagination — For queries returning 100k+ rows
+Server-side pagination — For queries returning 100k+ rows (SQL editor results; table/view grids already page on the server)
 Nice to Have:
 ~~Column pinning — Freeze ID/key columns on the left~~
 ~~Column reordering~~ — via Move earlier/later in the column menu; dragging headers not done
@@ -19,10 +50,14 @@ Done for single-column keys: the arrow on a FK cell (or right-click → Open
 <table>) opens the referenced table in a new tab filtered to `col = value`.
 Multi-column keys are not navigable yet. Table tabs are now keyed per tab, so
 two tabs on one table keep separate filters.
-- **`int8` values above 2^53 lose precision.** `decode.rs` emits them as JSON
-  numbers, so a snowflake-style id displays rounded, edits the wrong value and
-  FK navigation filters on the rounded value. Emit them as strings past
-  `Number.MAX_SAFE_INTEGER`.
+- ~~**`int8` values above 2^53 lose precision.**~~ Fixed: `int8_to_json` in
+  `decode.rs` emits `int8` and `int8[]` values past `Number.MAX_SAFE_INTEGER`
+  as strings in `Display` mode; exports stay numbers since they never reach
+  JS. Edit WHERE clauses and FK filters already took strings. `TableRow`
+  styles string cells in numeric columns as numbers, so `numeric` columns
+  now right-align too. Covered by `int8_past_js_safe_range_displays_as_string`
+  and `large_int8_survives_decoding`. `MONEY` still goes through `f64` and
+  loses cents past ~$90 trillion — not worth fixing unless someone asks.
 - **The structure view's FK column uses `information_schema`**
   (`get_table_structure`), which joins constraints by name only and multiplies
   out multi-column keys. `relation::column_references` shows the `pg_catalog`
@@ -46,17 +81,49 @@ timeout instead of letting the pool retry for 30s and report `PoolTimedOut`.
   `PgConnectOptions` built field by field because sqlx only applies `.pgpass`
   while parsing a URL. Covered by `types::tests` and
   `password_with_url_special_characters_connects` (needs the dev database).
-- **Switching connections leaves the previous pool open.** Only the Close
-  button and delete call `close_connection`; navigating to another connection
-  keeps the old pool alive until the app quits.
+- ~~**Switching connections leaves the previous pool open.**~~ Fixed: the
+  workspace owns its connection — `ConnectionDetails` connects on mount and
+  closes on unmount, so switching, going home and Close all close it.
+  `services/liveConnection.ts` queues opens and closes per connection id,
+  because StrictMode and reconnect-after-edit overlap an unmount's close with
+  the next mount's open. `establish_connection` closes any pool it replaces.
+- **Leaving warns before rolling back.** Switching already closed the SQL
+  tabs' sessions (`TabProvider`'s unmount), silently rolling back open
+  transactions. Now the sidebar links, the logo and Close go through
+  `WorkspaceLeaveContext.leaveTo`, which asks `sessions_with_open_work` and
+  confirms if a tab has an open or failed transaction or a running statement.
+  The probe is `transaction_timestamp() <> statement_timestamp()` over the
+  simple query protocol (`PgSession::activity`): sqlx keeps the server's
+  transaction status private, and the extended protocol gives false
+  positives — tested. Covered by `activity_tracks_typed_transactions` and
+  `running_statement_reports_running`. Deleting the open connection and
+  saving new settings for it run the same check through
+  `WorkspaceLeaveContext.findOpenWork`: delete lists the open work in its own
+  confirmation ("Delete and roll back"), and the edit modal checks before
+  saving, shows the work inline and turns Save into "Save and reconnect";
+  editing the form again re-checks.
+- **Not tested by hand yet** (computer use couldn't get screen permissions):
+  the leave dialog end to end — `BEGIN` in a SQL tab, switch, Stay keeps the
+  transaction, Leave rolls it back; a running `pg_sleep` showing "still
+  running"; Close and the logo going through the same check; deleting the
+  open connection and saving new host/credentials for it with a `BEGIN`
+  open; the old pool
+  disappearing from `pg_stat_activity` after a switch; and big `int8` ids
+  displaying exactly and editing the right row. The queue ordering is covered
+  by `src/services/liveConnection.test.ts` (fails with the queue removed);
+  the dialog itself needs the component test setup. The sidebar
+  collapse/expand on failure was checked by hand.
 
 ---
 
 ## Testing
 
-Vitest is set up (`pnpm test`, `pnpm test:watch`). Coverage so far is one file:
-`src/utils/sqlStatements.test.ts`, 21 cases over statement splitting and
-cursor-to-statement resolution.
+Vitest is set up (`pnpm test`, `pnpm test:watch`): 60 cases in four files —
+`src/utils/sqlStatements.test.ts` (statement splitting, cursor-to-statement
+resolution), the JSON and SQL exporters under `src/services/exporters/`, and
+`src/services/liveConnection.test.ts` (open/close ordering per connection,
+with `invoke` mocked).
+Rust: 68 tests (`cargo test` in `src-tauri`), several against the dev database.
 
 **A dedicated session should build this out.** What's missing, roughly in the
 order it has already cost us:
@@ -75,16 +142,19 @@ order it has already cost us:
   transaction), closing on tab close, closing when the connection closes.
 - **Script runs.** Stop at the first error; stop when a statement resets the
   session; the log's per-statement outcomes.
-- **Rust side is barely covered.** The exporters have unit tests, and
-  `drivers/postgres/decode.rs` and `exporters/mod.rs` have tests that run
-  against the seeded dev database (`dev/compose.yaml`) and skip themselves
-  when it isn't up — the pattern to copy for the rest. Most remaining driver
-  code is I/O against a live server. Worth covering: `rows_affected` from the
-  command tag for writes without `RETURNING`, the row cap and its `truncated`
-  flag, and that a truncated query doesn't stall the next one.
-- `cargo clippy --all-targets` is clean of errors. Three warnings remain, all
-  pre-existing: two `too_many_arguments` in the driver and one
-  `manual implementation of .is_multiple_of()`.
+- **Rust side is partly covered.** Unit tests cover the exporters, SQL
+  quoting, connection URLs and the filter WHERE builder
+  (`drivers/postgres/relation.rs`). Tests against the seeded dev database
+  cover decoding, export, reading/filtering/counting tables and views with
+  awkward names, foreign-key lookup, and special-character passwords; they
+  skip themselves when it isn't up — the pattern to copy. Still uncovered:
+  `rows_affected` from the command tag for writes without `RETURNING`, the row
+  cap and its `truncated` flag (`exec.rs`), and that a truncated query doesn't
+  stall the next one.
+- `cargo clippy --all-targets` is clean of errors. Four warnings remain, all
+  pre-existing: two `too_many_arguments` in the driver, one
+  `manual implementation of .is_multiple_of()`, and a collapsible `if` in
+  `decode.rs` test code.
 - Pure logic that is testable today with no infrastructure: `formatAsSqlLiteral`
   and `inferType` in `src/utils/sql.ts`, and the export CSV writer.
 

@@ -6,7 +6,6 @@ import {
   ReactNode,
 } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { invoke } from "@tauri-apps/api/core";
 import {
   ConnectionModal,
   ConnectionModalMode,
@@ -14,13 +13,18 @@ import {
 import { ConfirmDialog } from "@components/ui/dialog/ConfirmDialog";
 import { useConnections, Connection } from "@context/ConnectionsContext";
 import { useToast } from "@context/ToastContext";
+import { useWorkspaceLeave } from "@context/WorkspaceLeaveContext";
 import { deleteConnection } from "@services/connections";
+import { closeLive } from "@services/liveConnection";
 
 interface ConnectionActionsContextType {
   openNewConnection: () => void;
   openEditConnection: (id: string) => void;
   openDuplicateConnection: (id: string) => void;
-  /** Asks for confirmation, then closes and deletes the connection. */
+  /**
+   * Asks for confirmation, then closes and deletes the connection. If it is
+   * open with work that closing would roll back, the confirmation says so.
+   */
   requestDeleteConnection: (id: string) => void;
   /**
    * Changes whenever the connection's saved endpoint or credentials change.
@@ -33,19 +37,11 @@ const ConnectionActionsContext = createContext<
   ConnectionActionsContextType | undefined
 >(undefined);
 
-/** Close the backend's live connection, if any. Never throws. */
-async function closeLive(id: string) {
-  try {
-    await invoke("close_connection", { id });
-  } catch (e) {
-    console.error("Failed to close connection:", e);
-  }
-}
-
 /**
  * Owns everything that creates, changes or removes a saved connection, so the
  * sidebar, the Welcome page and the connection workspace all offer the same
- * actions with the same behaviour. Must sit inside the router.
+ * actions with the same behaviour. Must sit inside the router and the
+ * WorkspaceLeaveProvider.
  */
 export function ConnectionActionsProvider({
   children,
@@ -56,9 +52,12 @@ export function ConnectionActionsProvider({
   const { pathname } = useLocation();
   const { connections, refreshConnections } = useConnections();
   const toast = useToast();
+  const { findOpenWork } = useWorkspaceLeave();
 
   const [modal, setModal] = useState<ConnectionModalMode | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<Connection | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(
+    null,
+  );
   const [epochs, setEpochs] = useState<Record<string, number>>({});
 
   const isViewing = useCallback(
@@ -78,11 +77,15 @@ export function ConnectionActionsProvider({
   const closeModal = useCallback(() => setModal(null), []);
 
   const requestDeleteConnection = useCallback(
-    (id: string) => {
+    async (id: string) => {
       const conn = connections.find((c) => c.id === id);
-      if (conn) setPendingDelete(conn);
+      if (!conn) return;
+      // Only the open workspace holds a live connection, so a connection
+      // that isn't open has nothing to lose.
+      const openWork = isViewing(id) ? await findOpenWork() : [];
+      setPendingDelete({ conn, openWork });
     },
-    [connections],
+    [connections, isViewing, findOpenWork],
   );
 
   const connectionEpoch = useCallback(
@@ -102,8 +105,8 @@ export function ConnectionActionsProvider({
   const cancelDelete = useCallback(() => setPendingDelete(null), []);
 
   const confirmDelete = useCallback(async () => {
-    const conn = pendingDelete;
-    if (!conn) return;
+    if (!pendingDelete) return;
+    const { conn } = pendingDelete;
     setPendingDelete(null);
 
     // Leave the workspace first so nothing keeps querying a connection that
@@ -137,24 +140,35 @@ export function ConnectionActionsProvider({
       <ConnectionModal
         mode={modal}
         isOpenInWorkspace={modal?.kind === "edit" && isViewing(modal.id)}
+        findOpenWork={findOpenWork}
         onClose={closeModal}
         onSaved={handleSaved}
       />
       <ConfirmDialog
         isOpen={pendingDelete !== null}
         title="Delete connection?"
-        message={
-          pendingDelete
-            ? `"${pendingDelete.name}" (${pendingDelete.host}:${pendingDelete.port}/${pendingDelete.database}) will be removed along with its saved password. The database itself is not touched.`
-            : ""
+        message={pendingDelete ? deleteMessage(pendingDelete) : ""}
+        confirmLabel={
+          pendingDelete?.openWork.length ? "Delete and roll back" : "Delete"
         }
-        confirmLabel="Delete"
         variant="danger"
         onConfirm={confirmDelete}
         onCancel={cancelDelete}
       />
     </ConnectionActionsContext.Provider>
   );
+}
+
+interface PendingDelete {
+  conn: Connection;
+  /** What closing the open workspace would roll back; empty if nothing. */
+  openWork: string[];
+}
+
+function deleteMessage({ conn, openWork }: PendingDelete): string {
+  const removal = `"${conn.name}" (${conn.host}:${conn.port}/${conn.database}) will be removed along with its saved password. The database itself is not touched.`;
+  if (openWork.length === 0) return removal;
+  return `${removal} ${openWork.join(" ")} Deleting closes the connection, which rolls back any open transaction.`;
 }
 
 export function useConnectionActions() {

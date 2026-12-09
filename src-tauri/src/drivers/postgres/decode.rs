@@ -24,6 +24,24 @@ pub enum DecodeMode {
 /// Longest `bytea` rendered in full for display before it's abbreviated.
 const DISPLAY_BYTEA_LIMIT: usize = 100;
 
+/// `Number.MAX_SAFE_INTEGER`: the largest magnitude a JS number holds exactly.
+const JS_MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
+
+/// An `int8` as JSON. The frontend parses IPC payloads with `JSON.parse`,
+/// which rounds integers past 2^53 to the nearest double, so a snowflake-style
+/// id would display, edit and filter as a neighbouring value. For display,
+/// those become decimal strings; everything downstream (edit WHERE clauses,
+/// FK filters cast with `$1::int8`) already accepts a string. Exports stay
+/// numbers: they never leave Rust, where `i64` is exact.
+fn int8_to_json(i: i64, mode: DecodeMode) -> Value {
+    if mode == DecodeMode::Display && !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&i)
+    {
+        Value::String(i.to_string())
+    } else {
+        json!(i)
+    }
+}
+
 /// Decode a single row into a pre-allocated `Vec<Value>` indexed by the
 /// caller-supplied column order. `out` is cleared and refilled — caller can
 /// reuse the same buffer across rows to avoid per-row allocation.
@@ -150,7 +168,9 @@ fn decode_pg_value(row: &PgRow, ordinal: usize, type_name: &str, mode: DecodeMod
             try_decode(row, ordinal, type_name, |i: i16| json!(i))
         }
         "INT4" | "INTEGER" | "SERIAL" => try_decode(row, ordinal, type_name, |i: i32| json!(i)),
-        "INT8" | "BIGINT" | "BIGSERIAL" => try_decode(row, ordinal, type_name, |i: i64| json!(i)),
+        "INT8" | "BIGINT" | "BIGSERIAL" => {
+            try_decode(row, ordinal, type_name, |i: i64| int8_to_json(i, mode))
+        }
         // OID is internally an i32 in sqlx for Postgres
         "OID" => try_decode(row, ordinal, type_name, |i: i32| json!(i)),
 
@@ -336,7 +356,9 @@ fn decode_pg_value(row: &PgRow, ordinal: usize, type_name: &str, mode: DecodeMod
             try_decode(row, ordinal, type_name, |arr: Vec<i32>| json!(arr))
         }
         "_INT8" | "INT8[]" | "BIGINT[]" => {
-            try_decode(row, ordinal, type_name, |arr: Vec<i64>| json!(arr))
+            try_decode(row, ordinal, type_name, |arr: Vec<i64>| {
+                Value::Array(arr.into_iter().map(|i| int8_to_json(i, mode)).collect())
+            })
         }
         "_FLOAT4" | "FLOAT4[]" | "REAL[]" => {
             try_decode(row, ordinal, type_name, |arr: Vec<f32>| json!(arr))
@@ -724,5 +746,54 @@ mod tests {
                 "ordinal {ordinal} as {claimed_type} decoded to null"
             );
         }
+    }
+
+    #[test]
+    fn int8_past_js_safe_range_displays_as_string() {
+        let max = JS_MAX_SAFE_INTEGER;
+        for i in [0, 42, -42, max, -max] {
+            assert_eq!(int8_to_json(i, DecodeMode::Display), json!(i), "{i}");
+        }
+        for i in [max + 1, -max - 1, i64::MAX, i64::MIN] {
+            assert_eq!(
+                int8_to_json(i, DecodeMode::Display),
+                Value::String(i.to_string()),
+                "{i}"
+            );
+            // Exports never cross into JS, so they keep the exact number.
+            assert_eq!(int8_to_json(i, DecodeMode::Export), json!(i), "{i}");
+        }
+    }
+
+    /// End to end through the real decoder: a scalar and an array `int8`
+    /// holding 2^53 + 1, which `JSON.parse` would round to 2^53.
+    #[tokio::test]
+    async fn large_int8_survives_decoding() {
+        let Some(pool) = dev_pool().await else { return };
+
+        let row = sqlx::query(
+            "SELECT 9007199254740993::int8 AS big, \
+             ARRAY[1, 9007199254740993, -9223372036854775808]::int8[] AS bigs",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("query int8");
+
+        assert_eq!(
+            decode_pg_value(&row, 0, "INT8", DecodeMode::Display),
+            json!("9007199254740993")
+        );
+        assert_eq!(
+            decode_pg_value(&row, 1, "INT8[]", DecodeMode::Display),
+            json!([1, "9007199254740993", "-9223372036854775808"])
+        );
+        assert_eq!(
+            decode_pg_value(&row, 0, "INT8", DecodeMode::Export),
+            json!(9007199254740993_i64)
+        );
+        assert_eq!(
+            decode_pg_value(&row, 1, "INT8[]", DecodeMode::Export),
+            json!([1_i64, 9007199254740993_i64, i64::MIN])
+        );
     }
 }

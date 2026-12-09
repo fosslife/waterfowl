@@ -135,6 +135,28 @@ pub struct PaginatedTableData {
     pub columns: Vec<ColumnInfo>,
 }
 
+/// What an editor session is doing, as far as closing it is concerned.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionActivity {
+    /// Closing it loses nothing.
+    Idle,
+    /// A transaction is open, or failed and waiting for `ROLLBACK`. Closing
+    /// the session rolls it back.
+    InTransaction,
+    /// A statement is running, so there is no way to look. Whatever it is
+    /// part of finishes before the session closes, but a transaction around
+    /// it is still rolled back.
+    Running,
+}
+
+/// An editor session that closing its connection would cost something.
+#[derive(Serialize)]
+pub struct SessionWork {
+    pub session_id: String,
+    pub activity: SessionActivity,
+}
+
 /// Result of executing a SQL query.
 #[derive(Serialize)]
 pub struct QueryResult {

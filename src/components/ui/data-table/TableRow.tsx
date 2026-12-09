@@ -2,6 +2,7 @@ import { memo } from "react";
 import { Check } from "lucide-react";
 import { flexRender } from "@tanstack/react-table";
 import type { PaginationState } from "./DataTable";
+import { isNumericColumn } from "@utils/sql";
 import styles from "./DataTable.module.css";
 
 interface TableRowProps {
@@ -29,9 +30,16 @@ interface TableRowProps {
   ) => void;
 }
 
-function getCellClass(val: any): string {
+/**
+ * `pgType` matters for strings: an `int8` past 2^53 arrives as a string so it
+ * stays exact, and `numeric` always does, but both should still read as
+ * numbers.
+ */
+function getCellClass(val: any, pgType: string | undefined): string {
   if (val === null || val === undefined) return styles.cellNull;
   if (typeof val === "number") return styles.cellNumber;
+  if (typeof val === "string" && isNumericColumn(pgType))
+    return styles.cellNumber;
   if (typeof val === "boolean") return styles.cellBoolean;
   if (Array.isArray(val)) return styles.cellArray;
   if (typeof val === "object") return styles.cellJson;
@@ -89,7 +97,10 @@ export const TableRow = memo(function TableRow({
         const value = cell.getValue();
         const columnId = cell.column.id;
         const isCellSelected = selectedCellColumnId === columnId;
-        const cellClass = getCellClass(value);
+        const cellClass = getCellClass(
+          value,
+          cell.column.columnDef.meta?.type,
+        );
         const pinClass = colPinClass[columnId] ?? "";
         return (
           <td
