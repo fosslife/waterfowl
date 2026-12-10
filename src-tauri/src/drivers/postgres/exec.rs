@@ -88,3 +88,102 @@ pub(super) async fn run_statement(
         connection_spent: truncated,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::Connection;
+
+    /// Matches the credentials in `dev/compose.yaml` and `dev/seed.ts`.
+    const DEV_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/waterfowl_test";
+
+    async fn dev_connection() -> Option<PgConnection> {
+        match PgConnection::connect(DEV_DATABASE_URL).await {
+            Ok(conn) => Some(conn),
+            Err(e) => {
+                eprintln!("skipping: dev database unreachable ({e})");
+                None
+            }
+        }
+    }
+
+    async fn run(conn: &mut PgConnection, sql: &str) -> ExecOutcome {
+        run_statement(conn, sql).await.expect(sql)
+    }
+
+    /// Writes without `RETURNING` send back no rows, only a command tag; the
+    /// count has to come from the tag.
+    #[tokio::test]
+    async fn writes_without_returning_report_the_command_tag_count() {
+        let Some(mut conn) = dev_connection().await else {
+            return;
+        };
+
+        run(&mut conn, "CREATE TEMP TABLE affected_probe (n int)").await;
+
+        let insert = run(
+            &mut conn,
+            "INSERT INTO affected_probe SELECT generate_series(1, 25)",
+        )
+        .await;
+        assert_eq!(insert.result.rows_affected, 25);
+        assert!(insert.result.rows.is_empty());
+
+        let update = run(
+            &mut conn,
+            "UPDATE affected_probe SET n = n + 1 WHERE n <= 10",
+        )
+        .await;
+        assert_eq!(update.result.rows_affected, 10);
+        assert!(update.result.rows.is_empty());
+
+        let delete = run(&mut conn, "DELETE FROM affected_probe WHERE n > 20").await;
+        assert_eq!(delete.result.rows_affected, 5);
+
+        let none = run(&mut conn, "UPDATE affected_probe SET n = 0 WHERE false").await;
+        assert_eq!(none.result.rows_affected, 0);
+
+        let select = run(&mut conn, "SELECT * FROM affected_probe").await;
+        assert_eq!(select.result.rows_affected, 20);
+        assert_eq!(select.result.rows.len(), 20);
+        for outcome in [&insert, &update, &delete, &none, &select] {
+            assert!(!outcome.result.truncated);
+            assert!(!outcome.connection_spent);
+        }
+    }
+
+    #[tokio::test]
+    async fn result_exactly_at_the_cap_is_not_truncated() {
+        let Some(mut conn) = dev_connection().await else {
+            return;
+        };
+
+        let outcome = run(
+            &mut conn,
+            &format!("SELECT generate_series(1, {MAX_QUERY_ROWS})"),
+        )
+        .await;
+        assert_eq!(outcome.result.rows.len(), MAX_QUERY_ROWS);
+        assert_eq!(outcome.result.rows_affected, MAX_QUERY_ROWS as u64);
+        assert!(!outcome.result.truncated);
+        assert!(!outcome.connection_spent);
+    }
+
+    #[tokio::test]
+    async fn result_past_the_cap_is_truncated_and_spends_the_connection() {
+        let Some(mut conn) = dev_connection().await else {
+            return;
+        };
+
+        let outcome = run(
+            &mut conn,
+            &format!("SELECT generate_series(1, {})", MAX_QUERY_ROWS + 1),
+        )
+        .await;
+        assert_eq!(outcome.result.rows.len(), MAX_QUERY_ROWS);
+        // What was returned, not the server's `SELECT n` (never read).
+        assert_eq!(outcome.result.rows_affected, MAX_QUERY_ROWS as u64);
+        assert!(outcome.result.truncated);
+        assert!(outcome.connection_spent);
+    }
+}

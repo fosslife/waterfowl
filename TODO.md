@@ -33,16 +33,7 @@ Roughly in the order worth picking up.
    - Pure logic with no setup needed: `formatAsSqlLiteral` and `inferType` in
      `src/utils/sql.ts`, the CSV export writer.
 
-4. **Rust tests still missing:** `rows_affected` from the command tag for
-   writes without `RETURNING`; the `MAX_QUERY_ROWS` cap and `truncated` flag in
-   `exec.rs`; a truncated query not stalling the next one.
-
-5. **Structure view FK column uses `information_schema`**
-   (`get_table_structure`), which joins constraints by name and multiplies out
-   multi-column keys. Switch to the `pg_catalog` query in
-   `relation::column_references`.
-
-6. **Nice to have:**
+4. **Nice to have:**
    - Footer aggregates (SUM/AVG/COUNT for numeric columns).
    - Locale-aware date formatting.
    - Marker for empty / whitespace-only strings (NULL already shows as "NULL").
@@ -52,9 +43,9 @@ Roughly in the order worth picking up.
    - `MONEY` goes through `f64` and loses cents past ~$90 trillion.
    - Four pre-existing clippy warnings.
 
-7. **Paging SQL editor results past the row cap.** Large. `exec.rs` stops at
+5. **Paging SQL editor results past the row cap.** Large. `exec.rs` stops at
    `MAX_QUERY_ROWS` (10k) and sets `truncated`; real paging needs a
    server-side cursor held on the editor session.
 
-8. **"Apply migration through rust"** — unclear what this means; ask before
+6. **"Apply migration through rust"** — unclear what this means; ask before
    starting.

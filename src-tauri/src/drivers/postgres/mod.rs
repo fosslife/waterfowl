@@ -495,52 +495,53 @@ impl DatabaseDriver for PostgresDriver {
         table: &str,
         schema: &str,
     ) -> Result<TableStructure, String> {
-        // Get columns with detailed information
+        // Key flags and foreign keys come from `pg_catalog`, matched by
+        // attribute number. `information_schema`'s constraint views join on
+        // constraint names, which are only unique per table, and pair every
+        // column of a multi-column key with every referenced column: both
+        // multiplied the column rows.
         let column_rows = sqlx::query(
             r#"
-            SELECT 
+            SELECT
                 c.column_name,
                 c.data_type,
                 c.is_nullable = 'YES' as nullable,
                 c.column_default,
                 c.character_maximum_length::int,
                 c.numeric_precision::int,
-                col_description(
-                    (quote_ident($2) || '.' || quote_ident($1))::regclass::oid,
-                    c.ordinal_position
-                ) as description,
-                COALESCE(pk.is_pk, false) as is_primary_key,
-                COALESCE(uq.is_unique, false) as is_unique,
-                fk.foreign_table
+                col_description(a.attrelid, a.attnum) as description,
+                EXISTS (
+                    SELECT 1 FROM pg_constraint con
+                    WHERE con.conrelid = a.attrelid
+                      AND con.contype = 'p'
+                      AND a.attnum = ANY (con.conkey)
+                ) as is_primary_key,
+                EXISTS (
+                    SELECT 1 FROM pg_constraint con
+                    WHERE con.conrelid = a.attrelid
+                      AND con.contype = 'u'
+                      AND a.attnum = ANY (con.conkey)
+                ) as is_unique,
+                -- Each column of a foreign key paired with the referenced
+                -- column at the same position.
+                (
+                    SELECT string_agg(
+                        DISTINCT rn.nspname || '.' || rc.relname || '(' || ra.attname || ')',
+                        ', '
+                    )
+                    FROM pg_constraint con
+                    CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS k(attnum, ref_attnum)
+                    JOIN pg_class rc     ON rc.oid = con.confrelid
+                    JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+                    JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.ref_attnum
+                    WHERE con.conrelid = a.attrelid
+                      AND con.contype = 'f'
+                      AND k.attnum = a.attnum
+                ) as foreign_table
             FROM information_schema.columns c
-            LEFT JOIN (
-                SELECT kcu.column_name, true as is_pk
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu 
-                    ON tc.constraint_name = kcu.constraint_name
-                    AND tc.table_schema = kcu.table_schema
-                WHERE tc.table_schema = $2 AND tc.table_name = $1 AND tc.constraint_type = 'PRIMARY KEY'
-            ) pk ON c.column_name = pk.column_name
-            LEFT JOIN (
-                SELECT kcu.column_name, true as is_unique
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu 
-                    ON tc.constraint_name = kcu.constraint_name
-                    AND tc.table_schema = kcu.table_schema
-                WHERE tc.table_schema = $2 AND tc.table_name = $1 AND tc.constraint_type = 'UNIQUE'
-            ) uq ON c.column_name = uq.column_name
-            LEFT JOIN (
-                SELECT 
-                    kcu.column_name,
-                    ccu.table_schema || '.' || ccu.table_name || '(' || ccu.column_name || ')' as foreign_table
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu 
-                    ON tc.constraint_name = kcu.constraint_name
-                    AND tc.table_schema = kcu.table_schema
-                JOIN information_schema.constraint_column_usage ccu 
-                    ON tc.constraint_name = ccu.constraint_name
-                WHERE tc.table_schema = $2 AND tc.table_name = $1 AND tc.constraint_type = 'FOREIGN KEY'
-            ) fk ON c.column_name = fk.column_name
+            JOIN pg_namespace n ON n.nspname = c.table_schema
+            JOIN pg_class t     ON t.relnamespace = n.oid AND t.relname = c.table_name
+            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = c.column_name
             WHERE c.table_schema = $2 AND c.table_name = $1
             ORDER BY c.ordinal_position
             "#,
@@ -805,5 +806,117 @@ mod dev_database_tests {
 
         let schemas = outcome.expect("special-character password");
         assert!(schemas.iter().any(|s| s == "public"));
+    }
+
+    fn dev_config() -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "dev".to_string(),
+            host: "localhost".to_string(),
+            port: "5432".to_string(),
+            user: "postgres".to_string(),
+            password: Some("postgres".to_string()),
+            database: "waterfowl_test".to_string(),
+            driver: "postgres".to_string(),
+            default_schema: "public".to_string(),
+        }
+    }
+
+    /// A multi-column foreign key, plus a same-named constraint on another
+    /// table, used to multiply the column rows: one row per (column,
+    /// referenced column) pair, and a reference borrowed from the other
+    /// table's constraint.
+    #[tokio::test]
+    async fn table_structure_has_one_row_per_column_with_paired_references() {
+        let driver = match PostgresDriver::connect(&dev_config()).await {
+            Ok(driver) => driver,
+            Err(e) => {
+                eprintln!("skipping: dev database unreachable ({e})");
+                return;
+            }
+        };
+
+        let schema = "waterfowl_structure_probe";
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE;
+             CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.parent (a int, b int, PRIMARY KEY (a, b));
+             CREATE TABLE {schema}.child (
+                 id int PRIMARY KEY,
+                 pa int,
+                 pb int UNIQUE,
+                 CONSTRAINT shared_name FOREIGN KEY (pb, pa) REFERENCES {schema}.parent (b, a)
+             );
+             CREATE TABLE {schema}.other (
+                 x int PRIMARY KEY,
+                 CONSTRAINT shared_name FOREIGN KEY (x) REFERENCES {schema}.child (id)
+             );"
+        )))
+        .execute(&driver.pool)
+        .await
+        .expect("create probe schema");
+
+        let child = driver.get_table_structure("child", schema).await;
+        let parent = driver.get_table_structure("parent", schema).await;
+
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE;")))
+            .execute(&driver.pool)
+            .await
+            .expect("drop probe schema");
+
+        let summary = |s: TableStructure| -> Vec<(String, bool, bool, Option<String>)> {
+            s.columns
+                .into_iter()
+                .map(|c| (c.name, c.is_primary_key, c.is_unique, c.foreign_key))
+                .collect()
+        };
+        let fk = |col: &str| Some(format!("{schema}.parent({col})"));
+
+        assert_eq!(
+            summary(child.expect("child structure")),
+            vec![
+                ("id".to_string(), true, false, None),
+                ("pa".to_string(), false, false, fk("a")),
+                ("pb".to_string(), false, true, fk("b")),
+            ]
+        );
+        assert_eq!(
+            summary(parent.expect("parent structure")),
+            vec![
+                ("a".to_string(), true, false, None),
+                ("b".to_string(), true, false, None),
+            ]
+        );
+    }
+
+    /// The pooled path: a truncated result's connection must not go back to
+    /// the pool, where the next query would wait for it to drain.
+    #[tokio::test]
+    async fn truncated_pool_query_does_not_stall_the_next_one() {
+        let driver = match PostgresDriver::connect(&dev_config()).await {
+            Ok(driver) => driver,
+            Err(e) => {
+                eprintln!("skipping: dev database unreachable ({e})");
+                return;
+            }
+        };
+
+        let result = driver
+            .execute_query("SELECT generate_series(1, 200000000)")
+            .await
+            .expect("huge select");
+        assert!(result.truncated);
+
+        // Several in a row, so an idle poisoned connection can't be skipped
+        // by luck.
+        for _ in 0..5 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                driver.execute_query("SELECT 1"),
+            )
+            .await
+            .expect("next query stalled behind the truncated result")
+            .expect("SELECT 1");
+        }
     }
 }

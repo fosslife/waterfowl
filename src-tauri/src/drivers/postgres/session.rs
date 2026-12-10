@@ -201,4 +201,27 @@ mod tests {
         sleeper.await.unwrap().expect("pg_sleep");
         assert_eq!(session.activity().await, SessionActivity::Idle);
     }
+
+    /// A truncated result leaves the server streaming the rest down the
+    /// connection. The next statement must not queue behind that drain.
+    #[tokio::test]
+    async fn truncated_result_does_not_stall_the_next_statement() {
+        let Some(session) = dev_session().await else { return };
+
+        // Far more than the cap, and slow to drain over one connection.
+        let (result, reset) = session
+            .execute_query("SELECT generate_series(1, 200000000)")
+            .await
+            .expect("huge select");
+        assert!(result.truncated);
+        assert!(reset, "a truncated result must report the session reset");
+
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.execute_query("SELECT 1"),
+        )
+        .await
+        .expect("next statement stalled behind the truncated result");
+        assert!(!next.expect("SELECT 1").1);
+    }
 }
