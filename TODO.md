@@ -2,17 +2,24 @@
 
 Roughly in the order worth picking up.
 
-1. **Test keychain passwords on Linux and Windows.** Only macOS has been
-   tried. `secrets.rs` uses the Secret Service on Linux and Credential Manager
-   on Windows; neither has been run, and Windows isn't even compiled until
-   the release workflow builds it. On each, check:
-   - An existing connection's plain-text password moves to the keychain at
-     startup, and the `password` column in `waterfowl.db` ends up `NULL`.
+1. **Test saved passwords on Linux and Windows.** Only macOS has been tried
+   in the app. `secrets.rs` uses the Secret Service on Linux and Credential
+   Manager on Windows, falling back to `passwords.json` (mode `0600`, beside
+   `waterfowl.db`) on Linux when no Secret Service exists. A container probe
+   confirmed the Linux store fails to open without one, so the fallback
+   triggers; nothing else has run there, and Windows isn't even compiled
+   until the release workflow builds it. On each, check:
+   - An existing connection's plain-text password moves out of
+     `waterfowl.db` at startup (its `password` column ends up `NULL`).
    - Saving, editing (the form shows the saved password), connecting and
      deleting a connection.
-   - Linux without a Secret Service (no GNOME Keyring / KWallet): the app
-     opens, saving with a password shows a clear error, an unmoved password
-     still connects, and deleting a connection works.
+   - Linux with no Secret Service (e.g. niri with no keyring): passwords land
+     in `passwords.json`, readable only by the user; the connection form says
+     so; the file goes away when its last password is deleted.
+   - Then start a Secret Service (KeePassXC, GNOME Keyring, oo7) and restart:
+     the file's passwords move into it and the file goes away.
+   - A Secret Service that's locked, or where access is denied: saving
+     fails with an error, and nothing is written to the file.
 
 2. **Browser test for `DataTable`'s row bound.** Mount it with 10k rows at
    each mount point (`TablePanel`, `ViewPanel`, `SqlEditorTab`) and assert a

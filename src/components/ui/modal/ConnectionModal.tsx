@@ -23,7 +23,11 @@ import {
   getConnection,
   StoredConnection,
 } from "@services/connections";
-import { getSavedPassword } from "@services/secrets";
+import {
+  getPasswordStorage,
+  getSavedPassword,
+  type PasswordStorage,
+} from "@services/secrets";
 import styles from "./ConnectionModal.module.css";
 
 export type ConnectionModalMode =
@@ -154,6 +158,8 @@ export function ConnectionModal({
   const [reconnectWarning, setReconnectWarning] = useState<string[] | null>(
     null,
   );
+  const [passwordStorage, setPasswordStorage] =
+    useState<PasswordStorage | null>(null);
 
   const isOpen = mode !== null;
   const kind = mode?.kind;
@@ -212,6 +218,21 @@ export function ConnectionModal({
     // toast and onClose are stable; reloading only when the target changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, kind, sourceId]);
+
+  // Only to explain where a password goes when there is no keychain; if
+  // asking fails, saving will report the real problem.
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    getPasswordStorage()
+      .then((storage) => {
+        if (!cancelled) setPasswordStorage(storage);
+      })
+      .catch((e) => console.error("Failed to check password storage:", e));
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen]);
 
   const busy = isLoading || isTesting || isFetching;
 
@@ -451,6 +472,19 @@ export function ConnectionModal({
                     onChange={handleChange}
                   />
                 </div>
+                {passwordStorage?.kind === "file" && (
+                  <div className={styles.notice}>
+                    <Info size={14} className={styles.noticeIcon} />
+                    <span>
+                      No system keychain was found, so passwords are saved in{" "}
+                      <code>{passwordStorage.path}</code>, which only you can
+                      read (like <code>~/.pgpass</code>). It isn't encrypted. To
+                      keep them in a keychain, run a Secret Service such as
+                      KeePassXC or GNOME Keyring; saved passwords move there the
+                      next time Waterfowl starts.
+                    </span>
+                  </div>
+                )}
               </div>
             </form>
           )}

@@ -4,8 +4,10 @@
 //! saved passwords in the system keychain. The rest of a saved connection is
 //! stored on the JavaScript side, in SQLite.
 
+use std::sync::Arc;
+
 use crate::drivers::{DatabaseDriver, DriverConnection};
-use crate::secrets;
+use crate::secrets::{self, Secrets, Storage};
 use crate::state::AppState;
 use crate::types::{ConnectionConfig, SessionActivity, SessionWork};
 
@@ -21,15 +23,23 @@ pub async fn test_connection(connection: ConnectionConfig) -> Result<String, Str
 /// Replacing a live connection for the same id closes the old pool, so a
 /// reconnect can't strand one.
 ///
-/// A saved connection's password comes from the keychain when `connection`
+/// A saved connection's password is looked up here when `connection`
 /// doesn't carry one.
 #[tauri::command]
 pub async fn establish_connection(
     state: tauri::State<'_, AppState>,
+    secrets: tauri::State<'_, Arc<Secrets>>,
     id: String,
-    connection: ConnectionConfig,
+    mut connection: ConnectionConfig,
 ) -> Result<String, String> {
-    let connection = secrets::fill_password(connection).await?;
+    // Nothing to look up: don't open the keychain (or prompt) for nothing.
+    if connection.password.is_none() && connection.id.is_some() {
+        connection = secrets::run(secrets.inner().clone(), move |s| {
+            s.fill_password(&mut connection)?;
+            Ok(connection)
+        })
+        .await?;
+    }
     let driver_conn = DriverConnection::connect(&connection).await?;
 
     let replaced = state.connections.lock().unwrap().insert(id, driver_conn);
@@ -88,19 +98,39 @@ pub async fn close_connection(state: tauri::State<'_, AppState>, id: String) -> 
 /// The password saved for a connection, or `None` if it has none. Only the
 /// edit form needs it; connecting reads it on this side.
 #[tauri::command]
-pub async fn get_connection_password(id: String) -> Result<Option<String>, String> {
-    secrets::get(id).await
+pub async fn get_connection_password(
+    secrets: tauri::State<'_, Arc<Secrets>>,
+    id: String,
+) -> Result<Option<String>, String> {
+    secrets::run(secrets.inner().clone(), move |s| s.get(&id)).await
 }
 
-/// Save a connection's password in the keychain. `None` or an empty password
-/// removes the saved one.
+/// Save a connection's password. `None` or an empty password removes the
+/// saved one.
 #[tauri::command]
-pub async fn set_connection_password(id: String, password: Option<String>) -> Result<(), String> {
-    secrets::set(id, password).await
+pub async fn set_connection_password(
+    secrets: tauri::State<'_, Arc<Secrets>>,
+    id: String,
+    password: Option<String>,
+) -> Result<(), String> {
+    secrets::run(secrets.inner().clone(), move |s| {
+        s.set(&id, password.as_deref())
+    })
+    .await
 }
 
 /// Remove a connection's saved password, if it has one.
 #[tauri::command]
-pub async fn delete_connection_password(id: String) -> Result<(), String> {
-    secrets::delete(id).await
+pub async fn delete_connection_password(
+    secrets: tauri::State<'_, Arc<Secrets>>,
+    id: String,
+) -> Result<(), String> {
+    secrets::run(secrets.inner().clone(), move |s| s.delete(&id)).await
+}
+
+/// Where passwords are saved: the system keychain, or the file used when
+/// there is none. The connection form explains the file.
+#[tauri::command]
+pub async fn password_storage(secrets: tauri::State<'_, Arc<Secrets>>) -> Result<Storage, String> {
+    secrets::run(secrets.inner().clone(), |s| s.storage()).await
 }

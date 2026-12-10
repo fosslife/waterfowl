@@ -95,7 +95,7 @@ function ConnectionWorkspace() {
     setStatus("connecting");
 
     try {
-      // The saved settings; the backend reads the password from the keychain.
+      // The saved settings; the backend looks up the saved password itself.
       const connConfig = await getConnection(id);
       if (!connConfig) {
         throw new Error("Connection not found");

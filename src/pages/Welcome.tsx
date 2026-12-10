@@ -197,7 +197,7 @@ export function Welcome() {
               <TipCard
                 icon={<Shield size={18} />}
                 title="Secure Connections"
-                description="Connections are stored locally, and their passwords in your system keychain."
+                description="Connections are stored locally. Passwords go in your system keychain, or a file only you can read."
               />
               <TipCard
                 icon={<Zap size={18} />}

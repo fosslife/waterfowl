@@ -33,6 +33,15 @@ Grab the latest build for your platform from the
 macOS and Windows will warn that the app is from an unidentified developer —
 the builds aren't code-signed yet.
 
+### Saved passwords
+
+Connection passwords are kept in your system keychain: Keychain on macOS,
+Credential Manager on Windows, and the Secret Service on Linux (GNOME Keyring,
+KWallet, KeePassXC, oo7 and others provide it). Linux setups without a Secret
+Service get a `passwords.json` beside the app's database instead, readable only
+by you, like PostgreSQL's own `~/.pgpass`; it isn't encrypted. Start a Secret
+Service later and the passwords move into it the next time Waterfowl starts.
+
 ## Building from source
 
 You'll need [Node.js](https://nodejs.org) 24, [pnpm](https://pnpm.io) and a

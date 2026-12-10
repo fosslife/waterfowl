@@ -1,11 +1,21 @@
 /**
  * Saved connection passwords. They live in the system keychain (Keychain on
  * macOS, Credential Manager on Windows, the Secret Service on Linux), filed
- * under the connection's id; SQLite holds the rest of the connection.
+ * under the connection's id; SQLite holds the rest of the connection. On a
+ * Linux setup with no Secret Service, the backend keeps them in a file only
+ * the user can read instead (see `secrets.rs`).
  */
 
 import { invoke } from "@tauri-apps/api/core";
 import type Database from "@tauri-apps/plugin-sql";
+
+/** Where passwords are saved. */
+export type PasswordStorage =
+  { kind: "keychain" } | { kind: "file"; path: string };
+
+export function getPasswordStorage(): Promise<PasswordStorage> {
+  return invoke<PasswordStorage>("password_storage");
+}
 
 /** The saved password, or `null` if the connection has none. */
 export function getSavedPassword(id: string): Promise<string | null> {
@@ -26,8 +36,9 @@ export function deleteSavedPassword(id: string): Promise<void> {
 }
 
 /**
- * Move passwords saved in plain text by earlier versions into the keychain,
- * then scrub them from the database file.
+ * Move passwords saved in plain text by earlier versions into the keychain
+ * (or the backend's password file, without one), then scrub them from the
+ * database file.
  *
  * Runs on every start and is a no-op once every row is moved. A password the
  * keychain won't take stays where it is, so its connection keeps working,
@@ -58,7 +69,7 @@ export async function movePasswordsToKeychain(
       moved++;
     } catch (e) {
       console.error(
-        `Couldn't move the password of connection ${id} to the system keychain; it stays in the local database for now:`,
+        `Couldn't move the password of connection ${id} out of the local database; it stays there for now:`,
         e,
       );
     }

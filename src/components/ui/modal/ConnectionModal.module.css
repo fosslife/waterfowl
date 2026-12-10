@@ -205,6 +205,12 @@
   color: var(--color-accent-primary);
 }
 
+/* File paths are long and unbroken. */
+.notice code {
+  font-family: var(--font-mono);
+  word-break: break-all;
+}
+
 .notice[data-variant="warning"] {
   border-color: color-mix(
     in srgb,

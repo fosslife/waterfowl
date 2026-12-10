@@ -10,7 +10,7 @@ import {
   saveConnection,
 } from "@services/connections";
 import type { StoredConnection } from "@services/connections";
-import { getSavedPassword } from "@services/secrets";
+import { getPasswordStorage, getSavedPassword } from "@services/secrets";
 
 vi.mock("@services/connections", () => ({
   getConnections: vi.fn(),
@@ -19,7 +19,10 @@ vi.mock("@services/connections", () => ({
   deleteConnection: vi.fn(),
 }));
 
-vi.mock("@services/secrets", () => ({ getSavedPassword: vi.fn() }));
+vi.mock("@services/secrets", () => ({
+  getSavedPassword: vi.fn(),
+  getPasswordStorage: vi.fn(),
+}));
 
 const SAVED: StoredConnection = {
   id: "c1",
@@ -42,6 +45,7 @@ beforeEach(() => {
   vi.mocked(getConnection).mockResolvedValue(SAVED);
   vi.mocked(saveConnection).mockResolvedValue("c1");
   vi.mocked(getSavedPassword).mockReset().mockResolvedValue("secret");
+  vi.mocked(getPasswordStorage).mockResolvedValue({ kind: "keychain" });
 });
 
 function renderModal({
@@ -195,5 +199,28 @@ describe("ConnectionModal and the saved password", () => {
       await screen.findByText(/Couldn't use the system keychain: locked/),
     ).toBeTruthy();
     expect(saveConnection).not.toHaveBeenCalled();
+  });
+});
+
+describe("ConnectionModal without a system keychain", () => {
+  it("says where passwords go and that the file isn't encrypted", async () => {
+    vi.mocked(getPasswordStorage).mockResolvedValue({
+      kind: "file",
+      path: "/home/me/.config/com.fosslife.waterfowl/passwords.json",
+    });
+    await renderEdit();
+
+    expect(
+      await screen.findByText(
+        "/home/me/.config/com.fosslife.waterfowl/passwords.json",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText(/It isn't encrypted/)).toBeTruthy();
+  });
+
+  it("says nothing when passwords go in the keychain", async () => {
+    await renderEdit();
+    await waitFor(() => expect(getPasswordStorage).toHaveBeenCalled());
+    expect(screen.queryByText(/No system keychain/)).toBeNull();
   });
 });

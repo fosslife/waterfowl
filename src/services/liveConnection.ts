@@ -40,7 +40,7 @@ export function establishLive(id: string, config: StoredConnection) {
         port: config.port,
         user: config.username,
         // Only set for a password not yet moved out of SQLite. Otherwise
-        // the backend reads the saved one from the keychain.
+        // the backend looks up the saved one itself.
         password: config.password,
         database: config.database_name,
         driver: config.driver,
