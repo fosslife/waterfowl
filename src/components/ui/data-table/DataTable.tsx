@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useDeferredValue,
 } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -50,6 +51,7 @@ import { SelectionSidebarPanel } from "./SelectionSidebar";
 import { PaginationControls } from "./Pagination";
 import { CellSidebarPanel } from "./CellSidebarPanel";
 import { ContextMenu } from "./ContextMenu";
+import { GridSearch, findMatches, isFindShortcut } from "./GridSearch";
 import {
   FilterCell,
   FilterBar,
@@ -241,6 +243,11 @@ export function DataTable({
   const [exportMode, setExportMode] = useState<"full" | "selection" | null>(
     null,
   );
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  // Bumped on every Ctrl+F so an open search bar refocuses its input.
+  const [searchFocusToken, setSearchFocusToken] = useState(0);
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
   const {
@@ -663,6 +670,94 @@ export function DataTable({
     overscan: 10,
   });
 
+  // --- Find in results ------------------------------------------------------
+  // Searches the current page as displayed: sorted row order, visible columns
+  // in render order. Deferred so typing stays responsive on large pages.
+  const deferredQuery = useDeferredValue(searchOpen ? searchQuery : "");
+  const rowData = useMemo(() => rows.map((row) => row.original), [rows]);
+  const matches = useMemo(
+    () => findMatches(rowData, columnIds, deferredQuery),
+    [rowData, columnIds, deferredQuery],
+  );
+  const activeIndex = Math.min(
+    activeMatchIndex,
+    Math.max(matches.length - 1, 0),
+  );
+  const activeMatch = matches[activeIndex] ?? null;
+  // Per-row sets, so each TableRow gets a stable prop and stays memoized.
+  const matchesByRow = useMemo(() => {
+    const byRow = new Map<number, Set<string>>();
+    for (const { rowIndex, columnId } of matches) {
+      let set = byRow.get(rowIndex);
+      if (!set) byRow.set(rowIndex, (set = new Set()));
+      set.add(columnId);
+    }
+    return byRow;
+  }, [matches]);
+
+  const openSearch = useCallback(() => {
+    setSearchOpen(true);
+    setSearchFocusToken((t) => t + 1);
+  }, []);
+
+  // Closing leaves the current match selected, so arrow keys carry on from it.
+  const closeSearch = useCallback(() => {
+    if (activeMatch) setSelectedCell(activeMatch);
+    setSearchOpen(false);
+    tableContainerRef.current?.focus();
+  }, [activeMatch]);
+
+  const handleSearchQueryChange = useCallback((query: string) => {
+    setSearchQuery(query);
+    setActiveMatchIndex(0);
+  }, []);
+
+  const goToNextMatch = useCallback(() => {
+    if (matches.length === 0) return;
+    setActiveMatchIndex((activeIndex + 1) % matches.length);
+  }, [activeIndex, matches.length]);
+
+  const goToPreviousMatch = useCallback(() => {
+    if (matches.length === 0) return;
+    setActiveMatchIndex((activeIndex - 1 + matches.length) % matches.length);
+  }, [activeIndex, matches.length]);
+
+  // Ctrl+F (Cmd+F) anywhere in the grid opens the search bar. Bound here, not
+  // on the window, so the SQL editor keeps Ctrl+F for its own search.
+  const handleMainAreaKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (!isFindShortcut(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openSearch();
+    },
+    [openSearch],
+  );
+
+  // Bring the current match into view: the virtualizer renders its row, then
+  // the cell is scrolled to horizontally.
+  const activeMatchRow = activeMatch?.rowIndex;
+  const activeMatchColumn = activeMatch?.columnId;
+  useEffect(() => {
+    if (activeMatchRow === undefined || activeMatchColumn === undefined) return;
+    rowVirtualizer.scrollToIndex(activeMatchRow);
+    const timer = setTimeout(() => {
+      // Compared through the dataset, not a selector: column names can hold
+      // any character.
+      const cells =
+        tableContainerRef.current?.querySelectorAll<HTMLElement>(
+          `[data-cell-row="${activeMatchRow}"]`,
+        ) ?? [];
+      for (const cell of cells) {
+        if (cell.dataset.cellCol === activeMatchColumn) {
+          cell.scrollIntoView({ block: "nearest", inline: "nearest" });
+          break;
+        }
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [activeMatchRow, activeMatchColumn, rowVirtualizer]);
+
   const selectedCellInfo = useMemo(() => {
     if (!selectedCell) return null;
     const row = rows[selectedCell.rowIndex];
@@ -916,7 +1011,19 @@ export function DataTable({
 
   return (
     <div className={styles.container}>
-      <div className={styles.mainArea}>
+      <div className={styles.mainArea} onKeyDown={handleMainAreaKeyDown}>
+        {searchOpen && (
+          <GridSearch
+            query={searchQuery}
+            onQueryChange={handleSearchQueryChange}
+            matchCount={matches.length}
+            activeIndex={activeIndex}
+            onNext={goToNextMatch}
+            onPrevious={goToPreviousMatch}
+            onClose={closeSearch}
+            focusToken={searchFocusToken}
+          />
+        )}
         <div
           className={styles.wrapper}
           ref={tableContainerRef}
@@ -1075,6 +1182,12 @@ export function DataTable({
                       selectedCellColumnId={
                         selectedCell?.rowIndex === virtualRow.index
                           ? selectedCell.columnId
+                          : null
+                      }
+                      matchColumnIds={matchesByRow.get(virtualRow.index)}
+                      activeMatchColumnId={
+                        activeMatch?.rowIndex === virtualRow.index
+                          ? activeMatch.columnId
                           : null
                       }
                       onCellClick={handleCellClick}

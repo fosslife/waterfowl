@@ -21,6 +21,10 @@ interface TableRowProps {
   colPinClass: Record<string, string>;
   onToggleSelection: (index: number) => void;
   selectedCellColumnId?: string | null;
+  /** Columns of this row whose text matches the grid search. */
+  matchColumnIds?: ReadonlySet<string>;
+  /** Column of the current search match, when it is in this row. */
+  activeMatchColumnId?: string | null;
   onCellClick?: (rowIndex: number, columnId: string) => void;
   onCellDoubleClick?: (rowIndex: number, columnId: string) => void;
   onContextMenu?: (
@@ -57,6 +61,8 @@ export const TableRow = memo(function TableRow({
   colPinClass,
   onToggleSelection,
   selectedCellColumnId,
+  matchColumnIds,
+  activeMatchColumnId,
   onCellClick,
   onCellDoubleClick,
   onContextMenu,
@@ -106,6 +112,11 @@ export const TableRow = memo(function TableRow({
               cellClass,
               pinClass,
               isCellSelected ? styles.cellSelected : "",
+              activeMatchColumnId === columnId
+                ? styles.cellMatchActive
+                : matchColumnIds?.has(columnId)
+                  ? styles.cellMatch
+                  : "",
             ]
               .filter(Boolean)
               .join(" ")}
