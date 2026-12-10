@@ -24,11 +24,11 @@ edit data, and export results, without a browser tab in sight.
 Grab the latest build for your platform from the
 [releases page](https://github.com/fosslife/waterfowl/releases):
 
-| Platform | File |
-| --- | --- |
-| macOS (Apple Silicon) | `.dmg` |
-| Windows | `.msi` or `.exe` |
-| Linux | `.AppImage`, `.deb` or `.rpm` |
+| Platform              | File                          |
+| --------------------- | ----------------------------- |
+| macOS (Apple Silicon) | `.dmg`                        |
+| Windows               | `.msi` or `.exe`              |
+| Linux                 | `.AppImage`, `.deb` or `.rpm` |
 
 macOS and Windows will warn that the app is from an unidentified developer —
 the builds aren't code-signed yet.

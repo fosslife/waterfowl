@@ -148,9 +148,10 @@ impl PgSession {
         let Some(conn) = guard.as_mut() else {
             return SessionActivity::Idle;
         };
-        let probe = sqlx::raw_sql("SELECT 1 WHERE transaction_timestamp() <> statement_timestamp()")
-            .fetch_optional(&mut *conn)
-            .await;
+        let probe =
+            sqlx::raw_sql("SELECT 1 WHERE transaction_timestamp() <> statement_timestamp()")
+                .fetch_optional(&mut *conn)
+                .await;
         match probe {
             Ok(Some(_)) => SessionActivity::InTransaction,
             Ok(None) => SessionActivity::Idle,
@@ -207,7 +208,9 @@ mod tests {
     /// timing accident: run it enough times outside a transaction to catch one.
     #[tokio::test]
     async fn activity_tracks_typed_transactions() {
-        let Some(session) = dev_session().await else { return };
+        let Some(session) = dev_session().await else {
+            return;
+        };
 
         for _ in 0..200 {
             assert_eq!(session.activity().await, SessionActivity::Idle);
@@ -233,7 +236,9 @@ mod tests {
 
     #[tokio::test]
     async fn running_statement_reports_running() {
-        let Some(session) = dev_session().await else { return };
+        let Some(session) = dev_session().await else {
+            return;
+        };
 
         let busy = session.clone();
         let sleeper = tokio::spawn(async move { busy.execute_query("SELECT pg_sleep(1)").await });
@@ -248,7 +253,9 @@ mod tests {
     /// connection. The next statement must not queue behind that drain.
     #[tokio::test]
     async fn truncated_result_does_not_stall_the_next_statement() {
-        let Some(session) = dev_session().await else { return };
+        let Some(session) = dev_session().await else {
+            return;
+        };
 
         // Far more than the cap, and slow to drain over one connection.
         let (result, reset) = session
@@ -275,7 +282,9 @@ mod tests {
     /// opened early in the script are there for the statements after.
     #[tokio::test]
     async fn script_runs_every_statement_on_one_session() {
-        let Some(session) = dev_session().await else { return };
+        let Some(session) = dev_session().await else {
+            return;
+        };
 
         let run = session
             .run_script(script(&[
@@ -291,7 +300,12 @@ mod tests {
         assert_eq!(run.statements.len(), 5);
         for (i, entry) in run.statements.iter().enumerate() {
             assert_eq!(entry.index, i);
-            assert!(entry.error.is_none(), "{}: {:?}", entry.statement, entry.error);
+            assert!(
+                entry.error.is_none(),
+                "{}: {:?}",
+                entry.statement,
+                entry.error
+            );
         }
         let insert = run.statements[2].result.as_ref().unwrap();
         assert_eq!(insert.rows_affected, 2);
@@ -302,7 +316,9 @@ mod tests {
 
     #[tokio::test]
     async fn script_stops_at_the_first_error() {
-        let Some(session) = dev_session().await else { return };
+        let Some(session) = dev_session().await else {
+            return;
+        };
 
         let run = session
             .run_script(script(&["SELECT 1", "SELECT 1/0", "SELECT 3"]))
@@ -314,7 +330,11 @@ mod tests {
         let failed = &run.statements[1];
         assert!(failed.result.is_none());
         assert!(
-            failed.error.as_deref().unwrap_or("").contains("division by zero"),
+            failed
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("division by zero"),
             "{:?}",
             failed.error
         );
@@ -324,7 +344,9 @@ mod tests {
     /// a fresh connection, outside the script's transaction.
     #[tokio::test]
     async fn script_stops_when_a_statement_resets_the_session() {
-        let Some(session) = dev_session().await else { return };
+        let Some(session) = dev_session().await else {
+            return;
+        };
 
         let run = session
             .run_script(script(&[

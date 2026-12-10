@@ -8,7 +8,11 @@ import { sqlFormat } from "./sql";
  * format by importing it here and pushing it into the array — no other
  * file needs to know.
  */
-export const EXPORT_FORMATS: ExportFormat[] = [csvFormat, jsonFormat, sqlFormat];
+export const EXPORT_FORMATS: ExportFormat[] = [
+  csvFormat,
+  jsonFormat,
+  sqlFormat,
+];
 
 export function getExportFormat(id: string): ExportFormat | undefined {
   return EXPORT_FORMATS.find((f) => f.id === id);

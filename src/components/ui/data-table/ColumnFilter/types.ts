@@ -18,12 +18,7 @@ export interface ColumnFilter {
 }
 
 export type FilterCategory =
-  | "text"
-  | "numeric"
-  | "boolean"
-  | "date"
-  | "enum"
-  | "generic";
+  "text" | "numeric" | "boolean" | "date" | "enum" | "generic";
 
 /** Map PostgreSQL types to filter categories */
 export function getFilterCategory(pgType: string): FilterCategory {

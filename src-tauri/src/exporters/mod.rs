@@ -276,9 +276,7 @@ mod tests {
 
         // Row text rather than `EXCEPT`: the geometric types have no
         // equality operator.
-        let rows_as_text = |table: &str| {
-            format!("SELECT t::text FROM {table} t ORDER BY t::text")
-        };
+        let rows_as_text = |table: &str| format!("SELECT t::text FROM {table} t ORDER BY t::text");
         let source_rows: Vec<String> =
             sqlx::query_scalar(sqlx::AssertSqlSafe(rows_as_text("type_showcase")))
                 .fetch_all(&pool)
@@ -300,7 +298,10 @@ mod tests {
             .await;
 
         replay_result.expect("generated script replays without error");
-        assert!(!source_rows.is_empty(), "type_showcase is empty — run `pnpm seed`");
+        assert!(
+            !source_rows.is_empty(),
+            "type_showcase is empty — run `pnpm seed`"
+        );
         let replayed_rows = replayed_rows.expect("read replayed rows");
         assert_eq!(replayed_rows.len(), source_rows.len(), "row count");
         let differing: Vec<_> = source_rows
@@ -309,6 +310,9 @@ mod tests {
             .filter(|(a, b)| a != b)
             .take(3)
             .collect();
-        assert!(differing.is_empty(), "rows changed in the round trip: {differing:#?}");
+        assert!(
+            differing.is_empty(),
+            "rows changed in the round trip: {differing:#?}"
+        );
     }
 }

@@ -97,10 +97,7 @@ export const TableRow = memo(function TableRow({
         const value = cell.getValue();
         const columnId = cell.column.id;
         const isCellSelected = selectedCellColumnId === columnId;
-        const cellClass = getCellClass(
-          value,
-          cell.column.columnDef.meta?.type,
-        );
+        const cellClass = getCellClass(value, cell.column.columnDef.meta?.type);
         const pinClass = colPinClass[columnId] ?? "";
         return (
           <td

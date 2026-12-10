@@ -4,8 +4,8 @@ mod decode;
 mod exec;
 mod relation;
 mod session;
-mod wire_text;
 mod stream;
+mod wire_text;
 
 use relation::RelationKind;
 pub use session::PgSession;

@@ -196,10 +196,7 @@ pub fn inet(bytes: &[u8]) -> Option<String> {
     let len = usize::from(r.u8()?);
     let addr = r.take(len)?;
     let (addr, max_bits) = match (family, len) {
-        (2, 4) => (
-            std::net::IpAddr::from(<[u8; 4]>::try_from(addr).ok()?),
-            32,
-        ),
+        (2, 4) => (std::net::IpAddr::from(<[u8; 4]>::try_from(addr).ok()?), 32),
         (3, 16) => (
             std::net::IpAddr::from(<[u8; 16]>::try_from(addr).ok()?),
             128,

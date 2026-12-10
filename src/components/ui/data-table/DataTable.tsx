@@ -40,6 +40,7 @@ import styles from "./DataTable.module.css";
 import { TableRow } from "./TableRow";
 import { useToast } from "@context/ToastContext";
 import {
+  cellEditText,
   formatAsSqlLiteral,
   formatValue,
   inferType,
@@ -693,10 +694,10 @@ export function DataTable({
       setEditingCell({
         rowIndex,
         columnId,
-        value: value === null || value === undefined ? "" : String(value),
+        value: cellEditText(value, columnTypeMap[columnId]),
       });
     },
-    [cellActions, rows],
+    [cellActions, rows, columnTypeMap],
   );
 
   const handleEditChange = useCallback((value: string) => {
@@ -709,8 +710,11 @@ export function DataTable({
     if (!cell || !cellActions?.onCellUpdate) return;
     const row = rows[cell.rowIndex];
     if (!row) return;
-    const originalFormatted = formatValue(row.original[cell.columnId]);
-    if (cell.value === originalFormatted) return;
+    const original = cellEditText(
+      row.original[cell.columnId],
+      columnTypeMap[cell.columnId],
+    );
+    if (cell.value === original) return;
     try {
       await cellActions.onCellUpdate(row.original, cell.columnId, cell.value);
       toastContext.success("Cell updated successfully");
@@ -718,7 +722,7 @@ export function DataTable({
       toastContext.error("Failed to update cell");
       // Parent handles additional error display
     }
-  }, [editingCell, cellActions, rows, toastContext]);
+  }, [editingCell, cellActions, rows, columnTypeMap, toastContext]);
 
   const handleEditCancel = useCallback(() => {
     setEditingCell(null);

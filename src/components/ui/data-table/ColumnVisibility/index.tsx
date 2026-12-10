@@ -125,8 +125,7 @@ export function useColumnPinning(storageKey: string | undefined) {
   const setPinningPersisted = useCallback(
     (
       updater:
-        | ColumnPinningState
-        | ((prev: ColumnPinningState) => ColumnPinningState),
+        ColumnPinningState | ((prev: ColumnPinningState) => ColumnPinningState),
     ) => {
       setPinning((prev) => {
         const next = typeof updater === "function" ? updater(prev) : updater;

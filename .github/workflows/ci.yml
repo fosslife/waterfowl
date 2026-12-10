@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   frontend:
-    name: Frontend (types, build, tests)
+    name: Frontend (format, types, build, tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -28,12 +28,13 @@ jobs:
           cache: "pnpm"
 
       - run: pnpm install --frozen-lockfile
+      - run: pnpm exec prettier --check .
       # `tsc && vite build`: type errors and bundling errors both fail here.
       - run: pnpm build
       - run: pnpm test
 
   rust:
-    name: Rust (clippy, tests against PostgreSQL)
+    name: Rust (format, clippy, tests against PostgreSQL)
     runs-on: ubuntu-22.04
     services:
       # Same image, credentials and database as dev/compose.yaml, which is
@@ -75,10 +76,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+
+      # Before anything compiles, so a formatting slip fails early.
+      - name: Format
+        working-directory: src-tauri
+        run: cargo fmt --check
 
       # The Tauri crate embeds ../dist at compile time, so it must exist.
       - name: Build frontend

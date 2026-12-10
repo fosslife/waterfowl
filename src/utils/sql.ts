@@ -1,3 +1,5 @@
+import { arrayLiteral, isArrayType } from "./pgArray";
+
 export function formatAsSqlLiteral(val: any): string {
   if (val === null || val === undefined) return "NULL";
   if (typeof val === "boolean") return val ? "TRUE" : "FALSE";
@@ -9,6 +11,21 @@ export function formatAsSqlLiteral(val: any): string {
     return `'${JSON.stringify(val).replace(/'/g, "''")}'::jsonb`;
   }
   return `'${String(val).replace(/'/g, "''")}'`;
+}
+
+/**
+ * A cell's value as editable text that PostgreSQL reads back as the same
+ * value: an array column as an array literal (`{1,2}`), json as JSON, NULL
+ * as empty. The editor starts from this, and an edit that still equals it
+ * changed nothing.
+ */
+export function cellEditText(value: unknown, pgType?: string): string {
+  if (value === null || value === undefined) return "";
+  // A JS array is a PostgreSQL array only in an array column; in a json
+  // column it's a JSON array.
+  if (Array.isArray(value) && isArrayType(pgType)) return arrayLiteral(value);
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
 }
 
 export function inferType(data: Record<string, any>[], col: string): string {

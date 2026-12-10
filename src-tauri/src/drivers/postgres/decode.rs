@@ -35,8 +35,7 @@ const JS_MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 /// FK filters cast with `$1::int8`) already accepts a string. Exports stay
 /// numbers: they never leave Rust, where `i64` is exact.
 fn int8_to_json(i: i64, mode: DecodeMode) -> Value {
-    if mode == DecodeMode::Display && !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&i)
-    {
+    if mode == DecodeMode::Display && !(-JS_MAX_SAFE_INTEGER..=JS_MAX_SAFE_INTEGER).contains(&i) {
         Value::String(i.to_string())
     } else {
         json!(i)
@@ -152,9 +151,7 @@ fn decode_pg_value(row: &PgRow, ordinal: usize, type_name: &str, mode: DecodeMod
         }
         let bytes = value_ref.as_bytes().ok()?;
         match array_element_type(type_name) {
-            Some(element) => {
-                wire_text::array(bytes, |b| decode_binary(element, b, mode))
-            }
+            Some(element) => wire_text::array(bytes, |b| decode_binary(element, b, mode)),
             None => decode_binary(type_name, bytes, mode),
         }
     });
@@ -412,8 +409,8 @@ fn format_interval(interval: &sqlx::postgres::types::PgInterval) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::{AssertSqlSafe, PgPool};
     use sqlx::postgres::PgPoolOptions;
+    use sqlx::{AssertSqlSafe, PgPool};
 
     /// Matches the credentials in `dev/compose.yaml` and `dev/seed.ts`.
     const DEV_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/waterfowl_test";
@@ -458,10 +455,23 @@ mod tests {
 
     #[test]
     fn placeholders_are_told_apart_from_closed_ranges() {
-        for p in ["[BIT]", "[tsvector: \\x00]", "[PATH: 300 bytes]", "[INET[]]", "[XML - invalid UTF-8]"] {
+        for p in [
+            "[BIT]",
+            "[tsvector: \\x00]",
+            "[PATH: 300 bytes]",
+            "[INET[]]",
+            "[XML - invalid UTF-8]",
+        ] {
             assert!(is_placeholder(p), "{p}");
         }
-        for v in ["[1,5]", "[34.72,92.72]", "[2026-09-07 00:18:54.234,2026-12-08 13:47:51.876]", "[(0,1),(2,3)]", "[]", "plain"] {
+        for v in [
+            "[1,5]",
+            "[34.72,92.72]",
+            "[2026-09-07 00:18:54.234,2026-12-08 13:47:51.876]",
+            "[(0,1),(2,3)]",
+            "[]",
+            "plain",
+        ] {
             assert!(!is_placeholder(v), "{v}");
         }
     }
@@ -504,53 +514,169 @@ mod tests {
 
         let mut cases: Vec<(String, &str)> = Vec::new();
         for column in [
-            "col_macaddr8", "col_bit", "col_varbit", "col_line", "col_lseg", "col_path",
-            "col_polygon", "col_circle", "col_tsvector", "col_tsquery", "col_numeric",
-            "col_decimal", "col_numrange",
+            "col_macaddr8",
+            "col_bit",
+            "col_varbit",
+            "col_line",
+            "col_lseg",
+            "col_path",
+            "col_polygon",
+            "col_circle",
+            "col_tsvector",
+            "col_tsquery",
+            "col_numeric",
+            "col_decimal",
+            "col_numrange",
         ] {
             cases.push((format!("SELECT {column}, format('%s', {column}) FROM type_showcase WHERE {column} IS NOT NULL"), column));
         }
         let literals: &[(&str, &[&str])] = &[
-            ("macaddr8", &["08:00:2b:01:02:03:04:05", "ff:ff:ff:ff:ff:ff"]),
+            (
+                "macaddr8",
+                &["08:00:2b:01:02:03:04:05", "ff:ff:ff:ff:ff:ff"],
+            ),
             ("bit(3)", &["101"]),
-            ("varbit", &["", "1", "10101010101010101", "0000000000000000000000000000000000000000000000000000000000000000001"]),
+            (
+                "varbit",
+                &[
+                    "",
+                    "1",
+                    "10101010101010101",
+                    "0000000000000000000000000000000000000000000000000000000000000000001",
+                ],
+            ),
             ("line", &["{1,-2.5,3}", "{0.1,1e-05,1e15}"]),
             ("lseg", &["[(0,0),(1e20,-1e-20)]"]),
-            ("path", &["((0,0),(1,1),(2,0))", "[(0,0),(1,1)]", "[(0.30000000000000004,123456789012345)]"]),
+            (
+                "path",
+                &[
+                    "((0,0),(1,1),(2,0))",
+                    "[(0,0),(1,1)]",
+                    "[(0.30000000000000004,123456789012345)]",
+                ],
+            ),
             ("polygon", &["((0,0))", "((-1.5,2),(3,4),(5,-6))"]),
             ("circle", &["<(0,0),1>", "<(1.25,-3),0.0001>"]),
-            ("tsvector", &["", "'it''s':1A,7 'a\\b' nopos 'cat':2B,3C,4D", "'x':16383"]),
-            ("numeric", &[
-                "0", "0.00", "1.50", "-34.72", "100", "10000", "-10000.0001", "0.000012",
-                "123456789012345678901234567890.123456789", "NaN", "Infinity", "-Infinity",
-            ]),
+            (
+                "tsvector",
+                &["", "'it''s':1A,7 'a\\b' nopos 'cat':2B,3C,4D", "'x':16383"],
+            ),
+            (
+                "numeric",
+                &[
+                    "0",
+                    "0.00",
+                    "1.50",
+                    "-34.72",
+                    "100",
+                    "10000",
+                    "-10000.0001",
+                    "0.000012",
+                    "123456789012345678901234567890.123456789",
+                    "NaN",
+                    "Infinity",
+                    "-Infinity",
+                ],
+            ),
             ("numeric(10,2)", &["401.87", "0", "-0.5"]),
-            ("numrange", &["[1.50,2)", "(,3.000]", "(,)", "empty", "[0.000012,)"]),
+            (
+                "numrange",
+                &["[1.50,2)", "(,3.000]", "(,)", "empty", "[0.000012,)"],
+            ),
             ("int4range", &["empty", "[1,5)", "(,)", "(,5]"]),
-            ("int8range", &["empty", "[-9223372036854775808,9223372036854775807)"]),
-            ("daterange", &["empty", "[2026-01-01,2026-02-01)", "[2026-01-01,infinity)", "[0044-03-15 BC,)"]),
-            ("tsrange", &[
-                "empty", "[2026-01-01 10:00,2026-01-02 00:00:00.5)", "(,infinity)",
-                "[0044-03-15 12:00 BC,2026-01-01 00:00:00.000001]",
-            ]),
-            ("tstzrange", &["empty", "[2026-01-01 10:00+00,)", "(2026-01-01 10:00+05:30,2027-01-01)"]),
-            ("money", &["0", "1449.53", "-1234567.89", "-0.01", "92233720368547758.07"]),
-            ("timetz", &["10:00+05:30", "23:59:59.999999-08", "00:00+00", "12:00:00.5-03:30:15", "24:00:00+00"]),
-            ("inet", &["1.2.3.4", "1.2.3.4/24", "::1", "2001:db8::1/64", "::ffff:1.2.3.4"]),
+            (
+                "int8range",
+                &["empty", "[-9223372036854775808,9223372036854775807)"],
+            ),
+            (
+                "daterange",
+                &[
+                    "empty",
+                    "[2026-01-01,2026-02-01)",
+                    "[2026-01-01,infinity)",
+                    "[0044-03-15 BC,)",
+                ],
+            ),
+            (
+                "tsrange",
+                &[
+                    "empty",
+                    "[2026-01-01 10:00,2026-01-02 00:00:00.5)",
+                    "(,infinity)",
+                    "[0044-03-15 12:00 BC,2026-01-01 00:00:00.000001]",
+                ],
+            ),
+            (
+                "tstzrange",
+                &[
+                    "empty",
+                    "[2026-01-01 10:00+00,)",
+                    "(2026-01-01 10:00+05:30,2027-01-01)",
+                ],
+            ),
+            (
+                "money",
+                &[
+                    "0",
+                    "1449.53",
+                    "-1234567.89",
+                    "-0.01",
+                    "92233720368547758.07",
+                ],
+            ),
+            (
+                "timetz",
+                &[
+                    "10:00+05:30",
+                    "23:59:59.999999-08",
+                    "00:00+00",
+                    "12:00:00.5-03:30:15",
+                    "24:00:00+00",
+                ],
+            ),
+            (
+                "inet",
+                &[
+                    "1.2.3.4",
+                    "1.2.3.4/24",
+                    "::1",
+                    "2001:db8::1/64",
+                    "::ffff:1.2.3.4",
+                ],
+            ),
             ("cidr", &["10.0.0.0/8", "1.2.3.4/32", "2001:db8::/32"]),
             ("macaddr", &["08:00:2B:01:02:03"]),
             ("point", &["(1.5,-2)", "(0,1e-05)"]),
             ("box", &["(1,1),(0,0)", "(-1.5,2),(3,-4)"]),
-            ("tsquery", &[
-                "", "a", "a & (b | c)", "(a | b) & c", "a | b & c", "!(a | b)", "!!a", "!a <-> b",
-                "a <-> (b <-> c)", "(a <-> b) <-> c", "a <3> b", "a & b <-> c", "(a & b) <-> c",
-                "a:*AB & !c:D", "'it''s' & 'a\\b'", "a <0> b",
-            ]),
+            (
+                "tsquery",
+                &[
+                    "",
+                    "a",
+                    "a & (b | c)",
+                    "(a | b) & c",
+                    "a | b & c",
+                    "!(a | b)",
+                    "!!a",
+                    "!a <-> b",
+                    "a <-> (b <-> c)",
+                    "(a <-> b) <-> c",
+                    "a <3> b",
+                    "a & b <-> c",
+                    "(a & b) <-> c",
+                    "a:*AB & !c:D",
+                    "'it''s' & 'a\\b'",
+                    "a <0> b",
+                ],
+            ),
         ];
         for (ty, values) in literals {
             for value in *values {
                 let quoted = value.replace('\'', "''");
-                cases.push((format!("SELECT '{quoted}'::{ty}, format('%s', '{quoted}'::{ty})"), ty));
+                cases.push((
+                    format!("SELECT '{quoted}'::{ty}, format('%s', '{quoted}'::{ty})"),
+                    ty,
+                ));
             }
         }
 
@@ -571,7 +697,10 @@ mod tests {
                 }
             }
         }
-        assert!(checked > 100, "only {checked} values checked — run `pnpm seed`");
+        assert!(
+            checked > 100,
+            "only {checked} values checked — run `pnpm seed`"
+        );
         assert!(mismatches.is_empty(), "{mismatches:#?}");
     }
 
@@ -659,14 +788,20 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{sql}: {e}"));
             let decoded = decode_one(&row);
             if decoded != Value::Array(expected.clone()) {
-                failures.push(format!("{ty}: array {decoded}, scalars {}", Value::Array(expected)));
+                failures.push(format!(
+                    "{ty}: array {decoded}, scalars {}",
+                    Value::Array(expected)
+                ));
             }
         }
         assert!(failures.is_empty(), "{failures:#?}");
 
         for (sql, expected) in [
             ("SELECT '{}'::int4[]", json!([])),
-            ("SELECT '{{1,2},{3,NULL}}'::int4[]", json!([[1, 2], [3, null]])),
+            (
+                "SELECT '{{1,2},{3,NULL}}'::int4[]",
+                json!([[1, 2], [3, null]]),
+            ),
             ("SELECT '{{{a}},{{b}}}'::text[]", json!([[["a"]], [["b"]]])),
             // Lower bounds don't survive; the elements do.
             ("SELECT '[0:1]={x,y}'::text[]", json!(["x", "y"])),
@@ -797,5 +932,4 @@ mod tests {
             json!([1_i64, 9007199254740993_i64, i64::MIN])
         );
     }
-
 }
