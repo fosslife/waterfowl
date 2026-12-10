@@ -1,10 +1,13 @@
 name: CI
 
 # Every push, on every branch: a pull request's checks are the runs on its
-# head commit. Releases stay in release.yml.
+# head commit. Not on tags: release.yml calls this itself before it builds,
+# so a release tag would otherwise run it twice.
 on:
   push:
+    branches: ["**"]
   workflow_dispatch:
+  workflow_call:
 
 # A newer push to the same branch supersedes a run still in progress.
 concurrency:

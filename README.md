@@ -86,6 +86,18 @@ be looking at a green suite that tested nothing.
 
 Tear it down with `podman compose -f dev/compose.yaml down -v`.
 
+## Releasing
+
+```bash
+pnpm release minor            # or patch / major: bumps, commits, tags vX.Y.Z
+git push origin master --tags
+```
+
+Pushing the tag runs the release workflow. It checks that the tag matches the
+version in every file and is on `master`, runs CI, then builds every platform
+into a **draft** GitHub release. Auto-updates only see published releases, so
+try the builds, then publish the draft on GitHub to ship it.
+
 ## Contributing
 
 Issues and pull requests are welcome. If you're picking up something larger,
