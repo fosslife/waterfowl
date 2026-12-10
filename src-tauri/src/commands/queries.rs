@@ -6,7 +6,7 @@ use crate::drivers::DatabaseDriver;
 use crate::state::{AppState, SessionEntry};
 use crate::types::{
     ColumnFilter, DatabaseInfo, EnumValues, FunctionInfo, PaginatedTableData, QueryResult,
-    SchemaObjects, ScriptResult, ScriptStatementResult, SequenceInfo, TableStructure,
+    SchemaObjects, ScriptResult, SequenceInfo, TableStructure,
 };
 
 /// Helper to get a cloned connection from state.
@@ -209,41 +209,7 @@ pub async fn execute_script(
         .map(|entry| entry.session.clone())
         .ok_or_else(|| "No session for this editor tab".to_string())?;
 
-    let start_time = std::time::Instant::now();
-    let total = statements.len();
-    let mut results: Vec<ScriptStatementResult> = Vec::with_capacity(total);
-
-    for (index, statement) in statements.into_iter().enumerate() {
-        match session.execute_query(&statement).await {
-            Ok((mut result, session_reset)) => {
-                result.session_reset = session_reset;
-                results.push(ScriptStatementResult {
-                    index,
-                    statement,
-                    result: Some(result),
-                    error: None,
-                });
-                if session_reset {
-                    break;
-                }
-            }
-            Err(error) => {
-                results.push(ScriptStatementResult {
-                    index,
-                    statement,
-                    result: None,
-                    error: Some(error),
-                });
-                break;
-            }
-        }
-    }
-
-    Ok(ScriptResult {
-        stopped_early: results.len() < total,
-        statements: results,
-        execution_time_ms: start_time.elapsed().as_millis(),
-    })
+    Ok(session.run_script(statements).await)
 }
 
 /// Open a pinned session for a SQL editor tab, keyed by `session_id`.

@@ -116,7 +116,7 @@ mod tests {
         let driver = match PostgresDriver::connect(&dev_config()).await {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 return None;
             }
         };
@@ -235,16 +235,13 @@ mod tests {
     /// or a mis-escaped literal fails here even though the string-level tests
     /// pass, which is the whole point of running it against a real server.
     ///
-    /// Runs against `product_reviews`: three `text[]` columns, jsonb, numeric
-    /// and timestamps, and no column whose type the decoder can't handle.
-    /// Richer tables (`users`, `type_showcase`) can't round-trip yet — the
-    /// types in `KNOWN_PLACEHOLDER_COLUMNS` export as a `[TYPE: \x..]`
-    /// placeholder, and PostgreSQL rightly refuses to insert that back into a
-    /// `tsvector` or `line` column. Retarget this once those decoders land.
+    /// Runs against `type_showcase`, one column of every type the seed
+    /// covers, and compares the replayed rows' text with the source's, so a
+    /// value that inserts fine but comes back different fails too.
     #[tokio::test]
     async fn streamed_sql_replays_into_postgres() {
-        let opts = json!({"table": "product_reviews", "schema": "public"});
-        let Some(script) = stream_export("sql", opts, "product_reviews").await else {
+        let opts = json!({"table": "type_showcase", "schema": "public"});
+        let Some(script) = stream_export("sql", opts, "type_showcase").await else {
             return;
         };
 
@@ -262,14 +259,14 @@ mod tests {
         // one and drop it afterwards.
         sqlx::raw_sql(
             "DROP TABLE IF EXISTS export_replay_check; \
-             CREATE TABLE export_replay_check (LIKE product_reviews INCLUDING DEFAULTS);",
+             CREATE TABLE export_replay_check (LIKE type_showcase INCLUDING DEFAULTS);",
         )
         .execute(&pool)
         .await
         .expect("create scratch table");
 
         let replay = script.replace(
-            "\"public\".\"product_reviews\"",
+            "\"public\".\"type_showcase\"",
             "\"public\".\"export_replay_check\"",
         );
         // Replaying our own generated script is what this test exercises.
@@ -277,13 +274,19 @@ mod tests {
             .execute(&pool)
             .await;
 
-        let source_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM product_reviews")
-            .fetch_one(&pool)
-            .await
-            .expect("count source rows");
-        let replayed_rows: Option<i64> = if replay_result.is_ok() {
-            sqlx::query_scalar("SELECT COUNT(*) FROM export_replay_check")
-                .fetch_one(&pool)
+        // Row text rather than `EXCEPT`: the geometric types have no
+        // equality operator.
+        let rows_as_text = |table: &str| {
+            format!("SELECT t::text FROM {table} t ORDER BY t::text")
+        };
+        let source_rows: Vec<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(rows_as_text("type_showcase")))
+                .fetch_all(&pool)
+                .await
+                .expect("read source rows");
+        let replayed_rows: Option<Vec<String>> = if replay_result.is_ok() {
+            sqlx::query_scalar(sqlx::AssertSqlSafe(rows_as_text("export_replay_check")))
+                .fetch_all(&pool)
                 .await
                 .ok()
         } else {
@@ -297,10 +300,15 @@ mod tests {
             .await;
 
         replay_result.expect("generated script replays without error");
-        assert_eq!(
-            replayed_rows,
-            Some(source_rows),
-            "every exported row should survive the round trip"
-        );
+        assert!(!source_rows.is_empty(), "type_showcase is empty — run `pnpm seed`");
+        let replayed_rows = replayed_rows.expect("read replayed rows");
+        assert_eq!(replayed_rows.len(), source_rows.len(), "row count");
+        let differing: Vec<_> = source_rows
+            .iter()
+            .zip(&replayed_rows)
+            .filter(|(a, b)| a != b)
+            .take(3)
+            .collect();
+        assert!(differing.is_empty(), "rows changed in the round trip: {differing:#?}");
     }
 }

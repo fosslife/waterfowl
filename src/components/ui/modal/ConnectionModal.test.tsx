@@ -1,0 +1,145 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { ToastProvider } from "@context/ToastContext";
+import { ConnectionsProvider } from "@context/ConnectionsContext";
+import { ConnectionModal } from "./ConnectionModal";
+import {
+  getConnection,
+  getConnections,
+  saveConnection,
+} from "@services/connections";
+import type { StoredConnection } from "@services/connections";
+
+vi.mock("@services/connections", () => ({
+  getConnections: vi.fn(),
+  getConnection: vi.fn(),
+  saveConnection: vi.fn(),
+  deleteConnection: vi.fn(),
+}));
+
+const SAVED: StoredConnection = {
+  id: "c1",
+  name: "Prod",
+  host: "db.local",
+  port: "5432",
+  username: "postgres",
+  password: "secret",
+  database_name: "app",
+  driver: "postgres",
+  default_schema: "public",
+  created_at: "2026-01-01T00:00:00Z",
+  updated_at: "2026-01-01T00:00:00Z",
+};
+
+const OPEN_WORK = "Query 1 has an open transaction.";
+
+beforeEach(() => {
+  vi.mocked(getConnections).mockResolvedValue([SAVED]);
+  vi.mocked(getConnection).mockResolvedValue(SAVED);
+  vi.mocked(saveConnection).mockResolvedValue("c1");
+});
+
+async function renderEdit({
+  open = true,
+  work = [OPEN_WORK],
+}: { open?: boolean; work?: string[] } = {}) {
+  const findOpenWork = vi.fn(async () => work);
+  const onSaved = vi.fn();
+  const onClose = vi.fn();
+  render(
+    <ToastProvider>
+      <ConnectionsProvider>
+        <ConnectionModal
+          mode={{ kind: "edit", id: "c1" }}
+          isOpenInWorkspace={open}
+          findOpenWork={findOpenWork}
+          onClose={onClose}
+          onSaved={onSaved}
+        />
+      </ConnectionsProvider>
+    </ToastProvider>,
+  );
+  // The form appears once the saved connection has loaded.
+  await screen.findByDisplayValue("db.local");
+  return { findOpenWork, onSaved, onClose };
+}
+
+async function retype(label: string, value: string) {
+  const input = screen.getByLabelText(label);
+  await userEvent.clear(input);
+  await userEvent.type(input, value);
+}
+
+const save = (name: string | RegExp) =>
+  userEvent.click(screen.getByRole("button", { name }));
+
+describe("ConnectionModal when editing", () => {
+  it("warns before a save that would reconnect and roll back open work", async () => {
+    const { findOpenWork, onSaved } = await renderEdit();
+    await retype("Host", "db2.local");
+    await save("Save Changes");
+
+    expect(findOpenWork).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(new RegExp(OPEN_WORK))).toBeTruthy();
+    expect(saveConnection).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(
+      screen.getByRole("button", { name: "Save and reconnect" }),
+    ).toBeTruthy();
+  });
+
+  it("saves and reconnects once the warning is accepted", async () => {
+    const { onSaved, onClose } = await renderEdit();
+    await retype("Host", "db2.local");
+    await save("Save Changes");
+    await screen.findByText("Save and reconnect");
+    await save("Save and reconnect");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", true));
+    expect(saveConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "c1", host: "db2.local" }),
+    );
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("asks again if the form changes after the warning", async () => {
+    const { findOpenWork } = await renderEdit();
+    await retype("Host", "db2.local");
+    await save("Save Changes");
+    await screen.findByText("Save and reconnect");
+
+    await retype("Port", "5433");
+    expect(screen.queryByText(new RegExp(OPEN_WORK))).toBeNull();
+    await save("Save Changes");
+
+    await waitFor(() => expect(findOpenWork).toHaveBeenCalledTimes(2));
+    expect(saveConnection).not.toHaveBeenCalled();
+  });
+
+  it("saves without asking when only the name changes", async () => {
+    const { findOpenWork, onSaved } = await renderEdit();
+    await retype("Connection Name (Alias)", "Production");
+    await save("Save Changes");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", false));
+    expect(findOpenWork).not.toHaveBeenCalled();
+  });
+
+  it("saves without asking when there is no open work", async () => {
+    const { onSaved } = await renderEdit({ work: [] });
+    await retype("Host", "db2.local");
+    await save("Save Changes");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", true));
+  });
+
+  it("doesn't ask when the connection isn't open", async () => {
+    const { findOpenWork, onSaved } = await renderEdit({ open: false });
+    await retype("Password", "new-secret");
+    await save("Save Changes");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", true));
+    expect(findOpenWork).not.toHaveBeenCalled();
+  });
+});

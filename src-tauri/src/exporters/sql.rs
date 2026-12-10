@@ -9,7 +9,7 @@
 //! Literals are chosen from the JSON value, not the declared column type.
 //! That works because PostgreSQL casts a quoted literal to the target
 //! column's type on insert, so a `numeric` arriving as the string `"1.5"`
-//! (our decoder renders `BigDecimal` as text) still lands correctly as
+//! (our decoder renders `numeric` as text) still lands correctly as
 //! `'1.5'`. It also means the exporter doesn't need a second, parallel
 //! notion of the type system.
 //!

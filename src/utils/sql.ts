@@ -60,8 +60,17 @@ export function formatValue(val: any): string {
   if (typeof val === "boolean") return val ? "TRUE" : "FALSE";
   if (Array.isArray(val)) {
     // Display arrays as comma-separated values
-    return val.map((v) => (v === null ? "NULL" : String(v))).join(", ");
+    return val.map(formatArrayElement).join(", ");
   }
   if (typeof val === "object") return JSON.stringify(val);
   return String(val);
+}
+
+/** An array element: a nested array (a multi-dimensional PostgreSQL array)
+ *  keeps its brackets, and a json element shows as JSON. */
+function formatArrayElement(v: unknown): string {
+  if (v === null || v === undefined) return "NULL";
+  if (Array.isArray(v)) return `[${v.map(formatArrayElement).join(", ")}]`;
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
 }

@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";
@@ -40,5 +41,11 @@ export default defineConfig(async () => ({
       "@hooks": path.resolve(import.meta.dirname, "src/hooks"),
       "@assets": path.resolve(import.meta.dirname, "src/assets"),
     },
+  },
+
+  test: {
+    // Components render into a DOM; the pure-logic tests don't mind having one.
+    environment: "jsdom",
+    setupFiles: ["src/test/setup.ts"],
   },
 }));

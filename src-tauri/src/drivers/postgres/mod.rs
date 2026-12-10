@@ -4,6 +4,7 @@ mod decode;
 mod exec;
 mod relation;
 mod session;
+mod wire_text;
 mod stream;
 
 use relation::RelationKind;
@@ -761,7 +762,7 @@ mod dev_database_tests {
         {
             Ok(pool) => pool,
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 return;
             }
         };
@@ -831,7 +832,7 @@ mod dev_database_tests {
         let driver = match PostgresDriver::connect(&dev_config()).await {
             Ok(driver) => driver,
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 return;
             }
         };
@@ -896,7 +897,7 @@ mod dev_database_tests {
         let driver = match PostgresDriver::connect(&dev_config()).await {
             Ok(driver) => driver,
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 return;
             }
         };

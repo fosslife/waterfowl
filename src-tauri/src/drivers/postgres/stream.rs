@@ -33,6 +33,9 @@ impl PostgresDriver {
     /// `cancel`, when set true by another task, aborts after the current row.
     ///
     /// Returns the number of rows actually written.
+    // The table, its filters, cancellation and two callbacks are all
+    // independent inputs; a struct to carry them would only rename them.
+    #[allow(clippy::too_many_arguments)]
     pub async fn stream_table_data<F>(
         &self,
         table: &str,
@@ -92,7 +95,7 @@ impl PostgresDriver {
             on_row(&buf, &relation.columns)?;
             rows_written += 1;
 
-            if rows_written % PROGRESS_EVERY == 0 {
+            if rows_written.is_multiple_of(PROGRESS_EVERY) {
                 on_progress(StreamProgress {
                     rows_written,
                     total_estimate,

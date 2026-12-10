@@ -19,7 +19,7 @@ use sqlx::{ConnectOptions, Connection};
 use std::sync::Arc;
 
 use super::exec;
-use crate::types::{QueryResult, SessionActivity};
+use crate::types::{QueryResult, ScriptResult, ScriptStatementResult, SessionActivity};
 
 /// A database session bound to one editor tab. Cheap to clone — clones share
 /// the same underlying connection.
@@ -87,6 +87,48 @@ impl PgSession {
         Ok((outcome.result, false))
     }
 
+    /// Run `statements` in order on this session, stopping at the first error
+    /// or at the first statement that cost the session (see `execute_query`):
+    /// everything after it would run on a fresh connection, outside any
+    /// transaction the script had opened.
+    pub async fn run_script(&self, statements: Vec<String>) -> ScriptResult {
+        let start_time = std::time::Instant::now();
+        let total = statements.len();
+        let mut results: Vec<ScriptStatementResult> = Vec::with_capacity(total);
+
+        for (index, statement) in statements.into_iter().enumerate() {
+            match self.execute_query(&statement).await {
+                Ok((mut result, session_reset)) => {
+                    result.session_reset = session_reset;
+                    results.push(ScriptStatementResult {
+                        index,
+                        statement,
+                        result: Some(result),
+                        error: None,
+                    });
+                    if session_reset {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    results.push(ScriptStatementResult {
+                        index,
+                        statement,
+                        result: None,
+                        error: Some(error),
+                    });
+                    break;
+                }
+            }
+        }
+
+        ScriptResult {
+            stopped_early: results.len() < total,
+            statements: results,
+            execution_time_ms: start_time.elapsed().as_millis(),
+        }
+    }
+
     /// Whether closing this session now would lose anything. Never connects:
     /// a session that hasn't run a statement yet has nothing to lose.
     ///
@@ -144,7 +186,7 @@ mod tests {
         match session.execute_query("SELECT 1").await {
             Ok(_) => Some(session),
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 None
             }
         }
@@ -223,5 +265,88 @@ mod tests {
         .await
         .expect("next statement stalled behind the truncated result");
         assert!(!next.expect("SELECT 1").1);
+    }
+
+    fn script(statements: &[&str]) -> Vec<String> {
+        statements.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Statements share the session, so a temp table and a transaction
+    /// opened early in the script are there for the statements after.
+    #[tokio::test]
+    async fn script_runs_every_statement_on_one_session() {
+        let Some(session) = dev_session().await else { return };
+
+        let run = session
+            .run_script(script(&[
+                "BEGIN",
+                "CREATE TEMP TABLE script_probe (n int)",
+                "INSERT INTO script_probe VALUES (1), (2)",
+                "SELECT count(*) AS n FROM script_probe",
+                "ROLLBACK",
+            ]))
+            .await;
+
+        assert!(!run.stopped_early);
+        assert_eq!(run.statements.len(), 5);
+        for (i, entry) in run.statements.iter().enumerate() {
+            assert_eq!(entry.index, i);
+            assert!(entry.error.is_none(), "{}: {:?}", entry.statement, entry.error);
+        }
+        let insert = run.statements[2].result.as_ref().unwrap();
+        assert_eq!(insert.rows_affected, 2);
+        let count = run.statements[3].result.as_ref().unwrap();
+        assert_eq!(count.rows[0]["n"], 2);
+        assert_eq!(session.activity().await, SessionActivity::Idle);
+    }
+
+    #[tokio::test]
+    async fn script_stops_at_the_first_error() {
+        let Some(session) = dev_session().await else { return };
+
+        let run = session
+            .run_script(script(&["SELECT 1", "SELECT 1/0", "SELECT 3"]))
+            .await;
+
+        assert!(run.stopped_early);
+        assert_eq!(run.statements.len(), 2, "nothing after the failure runs");
+        assert!(run.statements[0].result.is_some());
+        let failed = &run.statements[1];
+        assert!(failed.result.is_none());
+        assert!(
+            failed.error.as_deref().unwrap_or("").contains("division by zero"),
+            "{:?}",
+            failed.error
+        );
+    }
+
+    /// A truncated result costs the session; whatever follows would run on
+    /// a fresh connection, outside the script's transaction.
+    #[tokio::test]
+    async fn script_stops_when_a_statement_resets_the_session() {
+        let Some(session) = dev_session().await else { return };
+
+        let run = session
+            .run_script(script(&[
+                "BEGIN",
+                "SELECT generate_series(1, 200000000)",
+                "COMMIT",
+            ]))
+            .await;
+
+        assert!(run.stopped_early);
+        assert_eq!(run.statements.len(), 2);
+        let huge = run.statements[1].result.as_ref().unwrap();
+        assert!(huge.truncated);
+        assert!(huge.session_reset);
+        assert_eq!(session.activity().await, SessionActivity::Idle);
+    }
+
+    #[tokio::test]
+    async fn empty_script_runs_nothing() {
+        let session = PgSession::new("postgresql://nobody@192.0.2.1:5432/none".to_string());
+        let run = session.run_script(Vec::new()).await;
+        assert!(run.statements.is_empty());
+        assert!(!run.stopped_early);
     }
 }

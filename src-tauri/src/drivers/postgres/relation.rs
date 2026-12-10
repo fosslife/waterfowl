@@ -501,7 +501,7 @@ mod dev_database_tests {
         match PostgresDriver::connect(&config).await {
             Ok(driver) => Some(driver),
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 None
             }
         }
@@ -620,7 +620,7 @@ mod foreign_key_tests {
         match PostgresDriver::connect(&config).await {
             Ok(driver) => Some(driver),
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 None
             }
         }

@@ -101,7 +101,7 @@ mod tests {
         match PgConnection::connect(DEV_DATABASE_URL).await {
             Ok(conn) => Some(conn),
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 None
             }
         }

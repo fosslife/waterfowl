@@ -7,6 +7,7 @@ use serde_json::{Map, Value, json};
 use sqlx::postgres::{PgRow, PgValueFormat};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 
+use super::wire_text;
 use crate::types::ColumnInfo;
 
 /// What the decoded value is for. The two consumers want different things
@@ -131,308 +132,167 @@ pub fn decode_rows(
     (results, columns_info)
 }
 
-/// Decodes `ordinal` as `T` and maps it through `to_value`, falling back to a
-/// raw-text read when the value doesn't match the type we expected.
-///
-/// `row.get()` panics on a decode failure, which takes the whole Tauri process
-/// down — a malformed value or a type the server reports differently than we
-/// assume is a user-visible crash rather than one bad cell. Every decode arm
-/// goes through here so the worst case is a placeholder string in one cell.
-fn try_decode<'r, T>(
-    row: &'r PgRow,
-    ordinal: usize,
-    type_name: &str,
-    to_value: impl FnOnce(T) -> Value,
-) -> Value
-where
-    T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
-{
-    match row.try_get::<T, _>(ordinal) {
-        Ok(v) => to_value(v),
-        Err(_) => decode_pg_raw_text(row, ordinal, type_name),
-    }
-}
-
 /// Decodes a PostgreSQL value to a serde_json::Value based on its type.
-/// Handles all common PostgreSQL data types.
+///
+/// Reads the raw bytes and decodes them with `decode_binary`, so a type
+/// reads the same on its own as it does inside an array. A value that
+/// doesn't decode falls back to `decode_pg_raw_text` rather than panicking:
+/// the worst case is a placeholder in one cell, never a crashed app.
 ///
 /// `mode` only affects values large enough that the grid would abbreviate
 /// them; everything else decodes identically either way.
 fn decode_pg_value(row: &PgRow, ordinal: usize, type_name: &str, mode: DecodeMode) -> Value {
-    match type_name {
-        // ===== Boolean =====
-        "BOOL" => try_decode(row, ordinal, type_name, |b: bool| Value::Bool(b)),
-
-        // ===== Integer types =====
-        "INT2" | "SMALLINT" | "SMALLSERIAL" => {
-            try_decode(row, ordinal, type_name, |i: i16| json!(i))
+    let decoded = row.try_get_raw(ordinal).ok().and_then(|value_ref| {
+        if value_ref.is_null() {
+            return Some(Value::Null);
         }
-        "INT4" | "INTEGER" | "SERIAL" => try_decode(row, ordinal, type_name, |i: i32| json!(i)),
-        "INT8" | "BIGINT" | "BIGSERIAL" => {
-            try_decode(row, ordinal, type_name, |i: i64| int8_to_json(i, mode))
+        // Text format (simple query protocol) is already the server's text.
+        if !matches!(value_ref.format(), PgValueFormat::Binary) {
+            return None;
         }
-        // OID is internally an i32 in sqlx for Postgres
-        "OID" => try_decode(row, ordinal, type_name, |i: i32| json!(i)),
+        let bytes = value_ref.as_bytes().ok()?;
+        match array_element_type(type_name) {
+            Some(element) => {
+                wire_text::array(bytes, |b| decode_binary(element, b, mode))
+            }
+            None => decode_binary(type_name, bytes, mode),
+        }
+    });
+    decoded.unwrap_or_else(|| decode_pg_raw_text(row, ordinal, type_name))
+}
 
-        // ===== Float types =====
-        "FLOAT4" | "REAL" => try_decode(row, ordinal, type_name, |f: f32| json!(f)),
-        "FLOAT8" | "DOUBLE PRECISION" => try_decode(row, ordinal, type_name, |f: f64| json!(f)),
+/// The element type of an array type: sqlx names arrays `INT4[]`, and
+/// `information_schema` names them `_int4`.
+fn array_element_type(type_name: &str) -> Option<&str> {
+    type_name
+        .strip_suffix("[]")
+        .or_else(|| type_name.strip_prefix('_'))
+}
 
-        // ===== Numeric/Decimal =====
-        "NUMERIC" | "DECIMAL" => match row.try_get::<sqlx::types::BigDecimal, _>(ordinal) {
-            Ok(d) => Value::String(d.to_string()),
-            Err(_) => Value::String("[NUMERIC]".to_string()),
+fn fixed<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    bytes.try_into().ok()
+}
+
+/// Decodes one value from its binary wire format. Used for a column's value
+/// and for each element of an array, so the two can't drift apart. `None`
+/// when the bytes aren't the shape the type promises.
+///
+/// Types with no natural JSON form read as the server's own text output
+/// (see `wire_text`). Dates and times keep the forms the grid has always
+/// shown: `timestamptz` as RFC 3339, the others as chrono prints them.
+fn decode_binary(type_name: &str, bytes: &[u8], mode: DecodeMode) -> Option<Value> {
+    use wire_text as w;
+    let text = |s: Option<String>| s.map(Value::String);
+
+    Some(match type_name {
+        "BOOL" => Value::Bool(fixed::<1>(bytes)?[0] != 0),
+        "INT2" | "SMALLINT" | "SMALLSERIAL" => json!(i16::from_be_bytes(fixed(bytes)?)),
+        "INT4" | "INTEGER" | "SERIAL" => json!(i32::from_be_bytes(fixed(bytes)?)),
+        "INT8" | "BIGINT" | "BIGSERIAL" => int8_to_json(i64::from_be_bytes(fixed(bytes)?), mode),
+        "OID" => json!(u32::from_be_bytes(fixed(bytes)?)),
+        "FLOAT4" | "REAL" => json!(f32::from_be_bytes(fixed(bytes)?)),
+        "FLOAT8" | "DOUBLE PRECISION" => json!(f64::from_be_bytes(fixed(bytes)?)),
+        // Not through `BigDecimal`: it drops the display scale, so `1.50`
+        // would print as `1.5000`, and it has no NaN or Infinity.
+        "NUMERIC" | "DECIMAL" => return text(w::numeric(bytes)),
+        "MONEY" => return text(w::money(bytes)),
+
+        "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UNKNOWN" | "XML" | "xml" => {
+            Value::String(std::str::from_utf8(bytes).ok()?.to_string())
+        }
+        "BYTEA" => bytea_value(bytes, mode),
+        "JSON" => serde_json::from_slice(bytes).ok()?,
+        // A version byte, then the JSON text.
+        "JSONB" => match bytes.split_first() {
+            Some((1, json)) => serde_json::from_slice(json).ok()?,
+            _ => return None,
         },
+        "UUID" => Value::String(uuid::Uuid::from_slice(bytes).ok()?.to_string()),
 
-        // ===== Money =====
-        "MONEY" => {
-            // Money is stored as i64 cents, we decode via PgMoney
-            match row.try_get::<sqlx::postgres::types::PgMoney, _>(ordinal) {
-                Ok(m) => Value::String(format!("${:.2}", m.0 as f64 / 100.0)),
-                Err(_) => Value::String("[MONEY]".to_string()),
+        "DATE" => Value::String(match w::date_days(i32::from_be_bytes(fixed(bytes)?))? {
+            Ok(d) => d.to_string(),
+            Err(infinity) => infinity.to_string(),
+        }),
+        "TIME" => {
+            let micros = i64::from_be_bytes(fixed(bytes)?);
+            let secs = u32::try_from(micros / 1_000_000).ok()?;
+            let nanos = u32::try_from(micros % 1_000_000).ok()? * 1000;
+            match chrono::NaiveTime::from_num_seconds_from_midnight_opt(secs, nanos) {
+                Some(t) => Value::String(t.to_string()),
+                // 24:00:00 is a valid `time`, but not a chrono one.
+                None => Value::String(w::time_of_day(micros)?),
             }
         }
-
-        // ===== Text types =====
-        "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UNKNOWN" => {
-            try_decode(row, ordinal, type_name, Value::String)
-        }
-
-        // ===== Binary =====
-        // Abbreviated for the grid, written in full for an export — the
-        // abbreviated form is `\x...` followed by a byte count, which is not
-        // something PostgreSQL will take back on insert.
-        "BYTEA" => try_decode(row, ordinal, type_name, |bytes: Vec<u8>| {
-            if mode == DecodeMode::Display && bytes.len() > DISPLAY_BYTEA_LIMIT {
-                Value::String(format!(
-                    "\\x{}... ({} bytes)",
-                    hex::encode(&bytes[..50]),
-                    bytes.len()
-                ))
-            } else {
-                Value::String(format!("\\x{}", hex::encode(&bytes)))
-            }
-        }),
-
-        // ===== JSON types =====
-        "JSON" | "JSONB" => try_decode(row, ordinal, type_name, |v: Value| v),
-
-        // ===== UUID =====
-        "UUID" => try_decode(row, ordinal, type_name, |u: uuid::Uuid| {
-            Value::String(u.to_string())
-        }),
-
-        // ===== Date/Time types =====
-        "DATE" => try_decode(row, ordinal, type_name, |d: chrono::NaiveDate| {
-            Value::String(d.to_string())
-        }),
-        "TIME" => try_decode(row, ordinal, type_name, |t: chrono::NaiveTime| {
-            Value::String(t.to_string())
-        }),
-        "TIMETZ" => {
-            // Time with timezone - decode as PgTimeTz
-            match row.try_get::<sqlx::postgres::types::PgTimeTz, _>(ordinal) {
-                Ok(t) => Value::String(format!("{}{:+}", t.time, t.offset.whole_seconds() / 3600)),
-                Err(_) => Value::String("[TIMETZ]".to_string()),
-            }
-        }
-        "TIMESTAMP" => try_decode(row, ordinal, type_name, |ts: chrono::NaiveDateTime| {
-            Value::String(ts.to_string())
-        }),
-        "TIMESTAMPTZ" => try_decode(
-            row,
-            ordinal,
-            type_name,
-            |ts: chrono::DateTime<chrono::Utc>| Value::String(ts.to_rfc3339()),
+        "TIMETZ" => return text(w::timetz(bytes)),
+        "TIMESTAMP" => Value::String(
+            match w::timestamp_micros(i64::from_be_bytes(fixed(bytes)?))? {
+                Ok(ts) => ts.to_string(),
+                Err(infinity) => infinity.to_string(),
+            },
         ),
-        "INTERVAL" => match row.try_get::<sqlx::postgres::types::PgInterval, _>(ordinal) {
-            Ok(interval) => format_interval(&interval),
-            Err(_) => Value::String("[INTERVAL]".to_string()),
-        },
-
-        // ===== Network types =====
-        "INET" => match row.try_get::<ipnetwork::IpNetwork, _>(ordinal) {
-            Ok(ip) => Value::String(ip.to_string()),
-            Err(_) => Value::String("[INET]".to_string()),
-        },
-        "CIDR" => match row.try_get::<ipnetwork::IpNetwork, _>(ordinal) {
-            Ok(ip) => Value::String(ip.to_string()),
-            Err(_) => Value::String("[CIDR]".to_string()),
-        },
-        "MACADDR" => match row.try_get::<mac_address::MacAddress, _>(ordinal) {
-            Ok(mac) => Value::String(mac.to_string()),
-            Err(_) => Value::String("[MACADDR]".to_string()),
-        },
-        "MACADDR8" => {
-            // MACADDR8 might not have direct support, try as bytes
-            match row.try_get::<mac_address::MacAddress, _>(ordinal) {
-                Ok(mac) => Value::String(mac.to_string()),
-                Err(_) => Value::String("[MACADDR8]".to_string()),
-            }
-        }
-
-        // ===== Geometric types =====
-        "POINT" => match row.try_get::<sqlx::postgres::types::PgPoint, _>(ordinal) {
-            Ok(p) => Value::String(format!("({},{})", p.x, p.y)),
-            Err(_) => Value::String("[POINT]".to_string()),
-        },
-        "LINE" => {
-            // LINE is stored as {A,B,C} representing Ax + By + C = 0
-            // sqlx doesn't have a built-in type, decode raw
-            decode_pg_raw_text(row, ordinal, "LINE")
-        }
-        "LSEG" => decode_pg_raw_text(row, ordinal, "LSEG"),
-        "BOX" => match row.try_get::<sqlx::postgres::types::PgBox, _>(ordinal) {
-            Ok(b) => Value::String(format!(
-                "(({},{}),({},{}))",
-                b.upper_right_x, b.upper_right_y, b.lower_left_x, b.lower_left_y
-            )),
-            Err(_) => decode_pg_raw_text(row, ordinal, "BOX"),
-        },
-        "PATH" => decode_pg_raw_text(row, ordinal, "PATH"),
-        "POLYGON" => decode_pg_raw_text(row, ordinal, "POLYGON"),
-        "CIRCLE" => decode_pg_raw_text(row, ordinal, "CIRCLE"),
-
-        // ===== Range types =====
-        "INT4RANGE" => match row.try_get::<sqlx::postgres::types::PgRange<i32>, _>(ordinal) {
-            Ok(r) => format_pg_range(&r),
-            Err(_) => Value::String("[INT4RANGE]".to_string()),
-        },
-        "INT8RANGE" => match row.try_get::<sqlx::postgres::types::PgRange<i64>, _>(ordinal) {
-            Ok(r) => format_pg_range(&r),
-            Err(_) => Value::String("[INT8RANGE]".to_string()),
-        },
-        "NUMRANGE" => {
-            match row.try_get::<sqlx::postgres::types::PgRange<sqlx::types::BigDecimal>, _>(ordinal)
-            {
-                Ok(r) => format_pg_range_decimal(&r),
-                Err(_) => Value::String("[NUMRANGE]".to_string()),
-            }
-        }
-        "DATERANGE" => {
-            match row.try_get::<sqlx::postgres::types::PgRange<chrono::NaiveDate>, _>(ordinal) {
-                Ok(r) => format_pg_range(&r),
-                Err(_) => Value::String("[DATERANGE]".to_string()),
-            }
-        }
-        "TSRANGE" => {
-            match row.try_get::<sqlx::postgres::types::PgRange<chrono::NaiveDateTime>, _>(ordinal) {
-                Ok(r) => format_pg_range(&r),
-                Err(_) => Value::String("[TSRANGE]".to_string()),
-            }
-        }
-        "TSTZRANGE" => {
-            match row.try_get::<sqlx::postgres::types::PgRange<chrono::DateTime<chrono::Utc>>, _>(
-                ordinal,
-            ) {
-                Ok(r) => format_pg_range(&r),
-                Err(_) => Value::String("[TSTZRANGE]".to_string()),
-            }
-        }
-
-        // ===== Bit string types =====
-        "BIT" | "VARBIT" => {
-            // BitVec requires the "bit-vec" feature, use raw text decode instead
-            decode_pg_raw_text(row, ordinal, type_name)
-        }
-
-        // ===== Text search types =====
-        "TSVECTOR" => decode_pg_raw_text(row, ordinal, "TSVECTOR"),
-        "TSQUERY" => decode_pg_raw_text(row, ordinal, "TSQUERY"),
-
-        // ===== XML =====
-        "XML" => match row.try_get::<String, _>(ordinal) {
-            Ok(s) => Value::String(s),
-            Err(_) => Value::String("[XML]".to_string()),
-        },
-
-        // ===== Array types =====
-        // Note: sqlx returns type names like "TEXT[]", "VARCHAR[]" (with [] suffix)
-        "_BOOL" | "BOOL[]" => try_decode(row, ordinal, type_name, |arr: Vec<bool>| json!(arr)),
-        "_INT2" | "INT2[]" | "SMALLINT[]" => {
-            try_decode(row, ordinal, type_name, |arr: Vec<i16>| json!(arr))
-        }
-        "_INT4" | "INT4[]" | "INTEGER[]" | "INT[]" => {
-            try_decode(row, ordinal, type_name, |arr: Vec<i32>| json!(arr))
-        }
-        "_INT8" | "INT8[]" | "BIGINT[]" => {
-            try_decode(row, ordinal, type_name, |arr: Vec<i64>| {
-                Value::Array(arr.into_iter().map(|i| int8_to_json(i, mode)).collect())
+        "TIMESTAMPTZ" => Value::String(
+            match w::timestamp_micros(i64::from_be_bytes(fixed(bytes)?))? {
+                Ok(ts) => ts.and_utc().to_rfc3339(),
+                Err(infinity) => infinity.to_string(),
+            },
+        ),
+        "INTERVAL" => {
+            let b = fixed::<16>(bytes)?;
+            format_interval(&sqlx::postgres::types::PgInterval {
+                microseconds: i64::from_be_bytes(b[0..8].try_into().ok()?),
+                days: i32::from_be_bytes(b[8..12].try_into().ok()?),
+                months: i32::from_be_bytes(b[12..16].try_into().ok()?),
             })
         }
-        "_FLOAT4" | "FLOAT4[]" | "REAL[]" => {
-            try_decode(row, ordinal, type_name, |arr: Vec<f32>| json!(arr))
-        }
-        "_FLOAT8" | "FLOAT8[]" | "DOUBLE PRECISION[]" => {
-            try_decode(row, ordinal, type_name, |arr: Vec<f64>| json!(arr))
-        }
-        "_TEXT" | "_VARCHAR" | "_BPCHAR" | "_NAME" | "TEXT[]" | "VARCHAR[]" | "BPCHAR[]"
-        | "NAME[]" | "CHAR[]" => try_decode(row, ordinal, type_name, |arr: Vec<String>| json!(arr)),
-        "_UUID" | "UUID[]" => try_decode(row, ordinal, type_name, |arr: Vec<uuid::Uuid>| {
-            let strings: Vec<String> = arr.iter().map(|u| u.to_string()).collect();
-            json!(strings)
-        }),
-        "_JSONB" | "_JSON" | "JSONB[]" | "JSON[]" => {
-            try_decode(row, ordinal, type_name, |arr: Vec<Value>| json!(arr))
-        }
-        "_INET" | "INET[]" => match row.try_get::<Vec<ipnetwork::IpNetwork>, _>(ordinal) {
-            Ok(arr) => {
-                let strings: Vec<String> = arr.iter().map(|ip| ip.to_string()).collect();
-                json!(strings)
-            }
-            Err(_) => Value::String("[INET[]]".to_string()),
-        },
-        "_DATE" | "DATE[]" => try_decode(row, ordinal, type_name, |arr: Vec<chrono::NaiveDate>| {
-            let strings: Vec<String> = arr.iter().map(|d| d.to_string()).collect();
-            json!(strings)
-        }),
-        "_TIMESTAMP" | "TIMESTAMP[]" => try_decode(
-            row,
-            ordinal,
-            type_name,
-            |arr: Vec<chrono::NaiveDateTime>| {
-                let strings: Vec<String> = arr.iter().map(|ts| ts.to_string()).collect();
-                json!(strings)
-            },
-        ),
-        "_TIMESTAMPTZ" | "TIMESTAMPTZ[]" => try_decode(
-            row,
-            ordinal,
-            type_name,
-            |arr: Vec<chrono::DateTime<chrono::Utc>>| {
-                let strings: Vec<String> = arr.iter().map(|ts| ts.to_rfc3339()).collect();
-                json!(strings)
-            },
-        ),
 
-        // ===== Custom ENUMs, arrays, and unknown types =====
+        "INET" | "CIDR" => return text(w::inet(bytes)),
+        "MACADDR" => return text(w::macaddr(bytes)),
+        "MACADDR8" => return text(w::macaddr8(bytes)),
+
+        "POINT" => return text(w::point_text(bytes)),
+        "LINE" => return text(w::line(bytes)),
+        "LSEG" => return text(w::lseg(bytes)),
+        "BOX" => return text(w::box_text(bytes)),
+        "PATH" => return text(w::path(bytes)),
+        "POLYGON" => return text(w::polygon(bytes)),
+        "CIRCLE" => return text(w::circle(bytes)),
+
+        "INT4RANGE" => return text(w::range(bytes, w::int4)),
+        "INT8RANGE" => return text(w::range(bytes, w::int8)),
+        "NUMRANGE" => return text(w::range(bytes, w::numeric)),
+        "DATERANGE" => return text(w::range(bytes, w::date)),
+        "TSRANGE" => return text(w::range(bytes, w::timestamp)),
+        "TSTZRANGE" => return text(w::range(bytes, w::timestamptz)),
+
+        "BIT" | "VARBIT" => return text(w::bits(bytes)),
+        // sqlx reports these two by their lowercase `pg_type` names.
+        "TSVECTOR" | "tsvector" => return text(w::tsvector(bytes)),
+        "TSQUERY" | "tsquery" => return text(w::tsquery(bytes)),
+
+        // Enums, and other types whose binary form is their text label.
+        // Packed binary that merely happens to be valid UTF-8 is not text.
         _ => {
-            // Check if this is an array type (ends with "[]" or starts with "_")
-            let is_array = type_name.ends_with("[]") || type_name.starts_with('_');
-
-            if is_array {
-                // Try to decode as Vec<String> - works for enum arrays, custom type arrays, etc.
-                match row.try_get::<Vec<String>, _>(ordinal) {
-                    Ok(arr) => {
-                        return json!(arr);
-                    }
-                    Err(_e) => {
-                        // Try raw text decode for array
-                        let result = decode_pg_raw_text(row, ordinal, type_name);
-                        return result;
-                    }
-                }
+            let s = std::str::from_utf8(bytes).ok()?;
+            if has_binary_control_chars(s) {
+                return None;
             }
-
-            // For non-array types, try to decode as String (works for ENUMs and many other types)
-            match row.try_get::<String, _>(ordinal) {
-                Ok(s) => Value::String(s),
-                Err(_e) => {
-                    // Try raw text decode as last resort
-                    decode_pg_raw_text(row, ordinal, type_name)
-                }
-            }
+            Value::String(s.to_string())
         }
+    })
+}
+
+/// `bytea` as `\x` hex: abbreviated for the grid, written in full for an
+/// export — the abbreviated form is `\x...` followed by a byte count, which
+/// is not something PostgreSQL will take back on insert.
+fn bytea_value(bytes: &[u8], mode: DecodeMode) -> Value {
+    if mode == DecodeMode::Display && bytes.len() > DISPLAY_BYTEA_LIMIT {
+        Value::String(format!(
+            "\\x{}... ({} bytes)",
+            hex::encode(&bytes[..50]),
+            bytes.len()
+        ))
+    } else {
+        Value::String(format!("\\x{}", hex::encode(bytes)))
     }
 }
 
@@ -549,50 +409,10 @@ fn format_interval(interval: &sqlx::postgres::types::PgInterval) -> Value {
     }
 }
 
-/// Formats a PgRange into a human-readable string.
-fn format_pg_range<T: std::fmt::Display>(range: &sqlx::postgres::types::PgRange<T>) -> Value {
-    use std::ops::Bound;
-
-    let start = match &range.start {
-        Bound::Included(v) => format!("[{}", v),
-        Bound::Excluded(v) => format!("({}", v),
-        Bound::Unbounded => "(".to_string(),
-    };
-
-    let end = match &range.end {
-        Bound::Included(v) => format!("{}]", v),
-        Bound::Excluded(v) => format!("{})", v),
-        Bound::Unbounded => ")".to_string(),
-    };
-
-    Value::String(format!("{},{}", start, end))
-}
-
-/// Formats a PgRange of BigDecimal.
-fn format_pg_range_decimal(
-    range: &sqlx::postgres::types::PgRange<sqlx::types::BigDecimal>,
-) -> Value {
-    use std::ops::Bound;
-
-    let start = match &range.start {
-        Bound::Included(v) => format!("[{}", v),
-        Bound::Excluded(v) => format!("({}", v),
-        Bound::Unbounded => "(".to_string(),
-    };
-
-    let end = match &range.end {
-        Bound::Included(v) => format!("{}]", v),
-        Bound::Excluded(v) => format!("{})", v),
-        Bound::Unbounded => ")".to_string(),
-    };
-
-    Value::String(format!("{},{}", start, end))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::PgPool;
+    use sqlx::{AssertSqlSafe, PgPool};
     use sqlx::postgres::PgPoolOptions;
 
     /// Matches the credentials in `dev/compose.yaml` and `dev/seed.ts`.
@@ -611,40 +431,41 @@ mod tests {
         {
             Ok(pool) => Some(pool),
             Err(e) => {
-                eprintln!("skipping: dev database unreachable ({e})");
+                crate::test_support::dev_database_unreachable(e);
                 None
             }
         }
     }
 
-    /// Columns of `type_showcase` that still render as a `[TYPE]` placeholder
-    /// or a hex dump instead of their real value. All pre-existing gaps, not
-    /// decode failures: the geometric and bit-string types have no sqlx
-    /// decoder here and fall through to `decode_pg_raw_text`, which can only
-    /// produce hex for a binary-format value; `macaddr8` is 8 bytes and the
-    /// `MacAddress` decoder wants 6; the three ranges fail `PgRange` decoding
-    /// while `int4range`/`int8range`/`daterange` succeed.
-    ///
-    /// Pinned so the list can only shrink. Remove entries as they get real
-    /// decoders.
-    const KNOWN_PLACEHOLDER_COLUMNS: &[&str] = &[
-        "col_bit",
-        "col_circle",
-        "col_line",
-        "col_lseg",
-        "col_macaddr8",
-        "col_numrange",
-        "col_path",
-        "col_polygon",
-        "col_tsquery",
-        "col_tsrange",
-        "col_tstzrange",
-        "col_tsvector",
-        "col_varbit",
-    ];
+    /// Whether `s` is one of the decoder's fallbacks — `[TYPE]`,
+    /// `[TYPE: \x...]`, `[TYPE: n bytes]`, `[TYPE - invalid UTF-8]` — rather
+    /// than a value. A closed range like `[1.5,2.5]` is a value: its "type
+    /// name" would contain `,` or `.` or `-`.
+    fn is_placeholder(s: &str) -> bool {
+        let Some(inner) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        let name = inner
+            .split(": ")
+            .next()
+            .unwrap_or(inner)
+            .trim_end_matches(" - invalid UTF-8");
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '[' | ']'))
+    }
 
-    /// Every column of `type_showcase` decodes to something, and only the
-    /// known-unsupported ones fall through to a `[TYPE]` placeholder.
+    #[test]
+    fn placeholders_are_told_apart_from_closed_ranges() {
+        for p in ["[BIT]", "[tsvector: \\x00]", "[PATH: 300 bytes]", "[INET[]]", "[XML - invalid UTF-8]"] {
+            assert!(is_placeholder(p), "{p}");
+        }
+        for v in ["[1,5]", "[34.72,92.72]", "[2026-09-07 00:18:54.234,2026-12-08 13:47:51.876]", "[(0,1),(2,3)]", "[]", "plain"] {
+            assert!(!is_placeholder(v), "{v}");
+        }
+    }
+
     #[tokio::test]
     async fn decodes_every_showcase_type() {
         let Some(pool) = dev_pool().await else { return };
@@ -661,18 +482,198 @@ mod tests {
         let mut placeholders: Vec<String> = Vec::new();
         for row in &decoded {
             for (name, value) in row {
-                if let Value::String(s) = value {
-                    if s.starts_with('[') && s.ends_with(']') && !placeholders.contains(name) {
-                        placeholders.push(name.clone());
-                    }
+                if let Value::String(s) = value
+                    && is_placeholder(s)
+                {
+                    placeholders.push(format!("{name} = {s}"));
                 }
             }
         }
-        placeholders.sort();
-        assert_eq!(
-            placeholders, KNOWN_PLACEHOLDER_COLUMNS,
-            "columns rendering as a placeholder changed"
-        );
+        assert!(placeholders.is_empty(), "placeholders: {placeholders:#?}");
+    }
+
+    /// Types decoded from their wire format (`wire_text`) must read exactly
+    /// as the server's output function prints them — `format('%s', ..)`,
+    /// not `::text`, which for `inet` is a different function that always
+    /// adds the netmask: every showcase value, plus the cases the
+    /// seed doesn't reach (quoting, weights, operator nesting, odd bit
+    /// lengths, exponent-sized floats).
+    #[tokio::test]
+    async fn wire_decoded_types_match_server_text() {
+        let Some(pool) = dev_pool().await else { return };
+
+        let mut cases: Vec<(String, &str)> = Vec::new();
+        for column in [
+            "col_macaddr8", "col_bit", "col_varbit", "col_line", "col_lseg", "col_path",
+            "col_polygon", "col_circle", "col_tsvector", "col_tsquery", "col_numeric",
+            "col_decimal", "col_numrange",
+        ] {
+            cases.push((format!("SELECT {column}, format('%s', {column}) FROM type_showcase WHERE {column} IS NOT NULL"), column));
+        }
+        let literals: &[(&str, &[&str])] = &[
+            ("macaddr8", &["08:00:2b:01:02:03:04:05", "ff:ff:ff:ff:ff:ff"]),
+            ("bit(3)", &["101"]),
+            ("varbit", &["", "1", "10101010101010101", "0000000000000000000000000000000000000000000000000000000000000000001"]),
+            ("line", &["{1,-2.5,3}", "{0.1,1e-05,1e15}"]),
+            ("lseg", &["[(0,0),(1e20,-1e-20)]"]),
+            ("path", &["((0,0),(1,1),(2,0))", "[(0,0),(1,1)]", "[(0.30000000000000004,123456789012345)]"]),
+            ("polygon", &["((0,0))", "((-1.5,2),(3,4),(5,-6))"]),
+            ("circle", &["<(0,0),1>", "<(1.25,-3),0.0001>"]),
+            ("tsvector", &["", "'it''s':1A,7 'a\\b' nopos 'cat':2B,3C,4D", "'x':16383"]),
+            ("numeric", &[
+                "0", "0.00", "1.50", "-34.72", "100", "10000", "-10000.0001", "0.000012",
+                "123456789012345678901234567890.123456789", "NaN", "Infinity", "-Infinity",
+            ]),
+            ("numeric(10,2)", &["401.87", "0", "-0.5"]),
+            ("numrange", &["[1.50,2)", "(,3.000]", "(,)", "empty", "[0.000012,)"]),
+            ("int4range", &["empty", "[1,5)", "(,)", "(,5]"]),
+            ("int8range", &["empty", "[-9223372036854775808,9223372036854775807)"]),
+            ("daterange", &["empty", "[2026-01-01,2026-02-01)", "[2026-01-01,infinity)", "[0044-03-15 BC,)"]),
+            ("tsrange", &[
+                "empty", "[2026-01-01 10:00,2026-01-02 00:00:00.5)", "(,infinity)",
+                "[0044-03-15 12:00 BC,2026-01-01 00:00:00.000001]",
+            ]),
+            ("tstzrange", &["empty", "[2026-01-01 10:00+00,)", "(2026-01-01 10:00+05:30,2027-01-01)"]),
+            ("money", &["0", "1449.53", "-1234567.89", "-0.01", "92233720368547758.07"]),
+            ("timetz", &["10:00+05:30", "23:59:59.999999-08", "00:00+00", "12:00:00.5-03:30:15", "24:00:00+00"]),
+            ("inet", &["1.2.3.4", "1.2.3.4/24", "::1", "2001:db8::1/64", "::ffff:1.2.3.4"]),
+            ("cidr", &["10.0.0.0/8", "1.2.3.4/32", "2001:db8::/32"]),
+            ("macaddr", &["08:00:2B:01:02:03"]),
+            ("point", &["(1.5,-2)", "(0,1e-05)"]),
+            ("box", &["(1,1),(0,0)", "(-1.5,2),(3,-4)"]),
+            ("tsquery", &[
+                "", "a", "a & (b | c)", "(a | b) & c", "a | b & c", "!(a | b)", "!!a", "!a <-> b",
+                "a <-> (b <-> c)", "(a <-> b) <-> c", "a <3> b", "a & b <-> c", "(a & b) <-> c",
+                "a:*AB & !c:D", "'it''s' & 'a\\b'", "a <0> b",
+            ]),
+        ];
+        for (ty, values) in literals {
+            for value in *values {
+                let quoted = value.replace('\'', "''");
+                cases.push((format!("SELECT '{quoted}'::{ty}, format('%s', '{quoted}'::{ty})"), ty));
+            }
+        }
+
+        let mut mismatches = Vec::new();
+        let mut checked = 0;
+        for (sql, label) in &cases {
+            let rows = sqlx::query(AssertSqlSafe(sql.as_str()))
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            for row in &rows {
+                let type_name = row.columns()[0].type_info().name().to_string();
+                let decoded = decode_pg_value(row, 0, &type_name, DecodeMode::Display);
+                let expected: String = row.get(1);
+                checked += 1;
+                if decoded != Value::String(expected.clone()) {
+                    mismatches.push(format!("{label}: decoded {decoded}, server {expected:?}"));
+                }
+            }
+        }
+        assert!(checked > 100, "only {checked} values checked — run `pnpm seed`");
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// Every element type decodes inside an array exactly as it does on its
+    /// own, with NULL elements as `null` — `Vec<T>` can't hold a NULL, so
+    /// one NULL used to turn the whole array into a hex placeholder.
+    #[tokio::test]
+    async fn array_elements_decode_like_scalars() {
+        let Some(pool) = dev_pool().await else { return };
+
+        let samples: &[(&str, &[&str])] = &[
+            ("bool", &["true", "false"]),
+            ("int2", &["1", "-32768"]),
+            ("int4", &["7", "-2147483648"]),
+            ("int8", &["1", "9007199254740993"]),
+            ("oid", &["4294967295"]),
+            ("float4", &["1.5", "-0.1"]),
+            ("float8", &["1.5", "1e300"]),
+            ("numeric", &["1.50", "NaN", "-0.000012"]),
+            ("money", &["1449.53", "-0.01"]),
+            ("text", &["a b", "", "quo\"te", "NULL", "{}"]),
+            ("varchar", &["x"]),
+            ("bpchar", &["x  "]),
+            ("name", &["pg_class"]),
+            ("\"char\"", &["c"]),
+            ("bytea", &["\\x01ff"]),
+            ("json", &["{\"a\":[1,null]}"]),
+            ("jsonb", &["{\"a\": [1, null]}", "\"s\""]),
+            ("uuid", &["5b33d3e6-5db7-421d-ab27-459931e79bb0"]),
+            ("date", &["2026-01-01", "infinity"]),
+            ("time", &["10:00:00.5", "24:00:00"]),
+            ("timetz", &["10:00+05:30"]),
+            ("timestamp", &["2026-01-01 10:00:00.123", "-infinity"]),
+            ("timestamptz", &["2026-01-01 10:00:00.123+02"]),
+            ("interval", &["1 year 2 mons 3 days 04:05:06.7", "-1 day"]),
+            ("inet", &["1.2.3.4", "10.0.0.0/8", "::1"]),
+            ("cidr", &["10.0.0.0/8"]),
+            ("macaddr", &["08:00:2b:01:02:03"]),
+            ("macaddr8", &["08:00:2b:01:02:03:04:05"]),
+            ("point", &["(1,2)"]),
+            ("line", &["{1,2,3}"]),
+            ("lseg", &["[(0,0),(1,1)]"]),
+            ("box", &["(1,1),(0,0)"]),
+            ("path", &["((0,0),(1,1))", "[(0,0),(1,1)]"]),
+            ("polygon", &["((0,0),(1,1),(1,0))"]),
+            ("circle", &["<(0,0),1>"]),
+            ("bit(3)", &["101"]),
+            ("varbit", &["", "1010101010"]),
+            ("tsvector", &["'a':1A b"]),
+            ("tsquery", &["a & !b"]),
+            ("xml", &["<a/>"]),
+            ("int4range", &["[1,5)", "empty"]),
+            ("int8range", &["(,3]"]),
+            ("numrange", &["[1.50,2)"]),
+            ("daterange", &["[2026-01-01,)"]),
+            ("tsrange", &["[2026-01-01 10:00,2026-01-02)"]),
+            ("tstzrange", &["[2026-01-01 10:00+00,)"]),
+            ("user_role", &["admin", "guest"]),
+        ];
+
+        let decode_one = |row: &PgRow| {
+            let type_name = row.columns()[0].type_info().name().to_string();
+            decode_pg_value(row, 0, &type_name, DecodeMode::Display)
+        };
+        let lit = |v: &str, ty: &str| format!("'{}'::{ty}", v.replace('\'', "''"));
+
+        let mut failures = Vec::new();
+        for (ty, values) in samples {
+            let mut expected = Vec::new();
+            for v in *values {
+                let row = sqlx::query(AssertSqlSafe(format!("SELECT {}", lit(v, ty))))
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("{ty} {v}: {e}"));
+                expected.push(decode_one(&row));
+            }
+            expected.insert(1, Value::Null);
+
+            let mut elements: Vec<String> = values.iter().map(|v| lit(v, ty)).collect();
+            elements.insert(1, "NULL".to_string());
+            let sql = format!("SELECT ARRAY[{}]::{ty}[]", elements.join(", "));
+            let row = sqlx::query(AssertSqlSafe(sql.as_str()))
+                .fetch_one(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let decoded = decode_one(&row);
+            if decoded != Value::Array(expected.clone()) {
+                failures.push(format!("{ty}: array {decoded}, scalars {}", Value::Array(expected)));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+
+        for (sql, expected) in [
+            ("SELECT '{}'::int4[]", json!([])),
+            ("SELECT '{{1,2},{3,NULL}}'::int4[]", json!([[1, 2], [3, null]])),
+            ("SELECT '{{{a}},{{b}}}'::text[]", json!([[["a"]], [["b"]]])),
+            // Lower bounds don't survive; the elements do.
+            ("SELECT '[0:1]={x,y}'::text[]", json!(["x", "y"])),
+        ] {
+            let row = sqlx::query(sql).fetch_one(&pool).await.expect(sql);
+            assert_eq!(decode_one(&row), expected, "{sql}");
+        }
     }
 
     /// A `bytea` past the display limit is abbreviated for the grid but must
@@ -796,4 +797,5 @@ mod tests {
             json!([1_i64, 9007199254740993_i64, i64::MIN])
         );
     }
+
 }

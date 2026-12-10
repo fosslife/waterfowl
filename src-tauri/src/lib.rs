@@ -24,6 +24,9 @@ mod sql;
 mod state;
 mod types;
 
+#[cfg(test)]
+mod test_support;
+
 use state::AppState;
 use std::env;
 use tauri::Manager;

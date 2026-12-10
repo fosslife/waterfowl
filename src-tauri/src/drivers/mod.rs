@@ -13,7 +13,8 @@ pub use postgres::StreamProgress;
 
 use crate::types::{
     ColumnFilter, ColumnInfo, ConnectionConfig, DatabaseInfo, EnumValues, FunctionInfo,
-    PaginatedTableData, QueryResult, SchemaObjects, SequenceInfo, SessionActivity, TableStructure,
+    PaginatedTableData, QueryResult, SchemaObjects, ScriptResult, SequenceInfo, SessionActivity,
+    TableStructure,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -133,6 +134,13 @@ impl DriverSession {
         }
     }
 
+    /// Run statements in order, stopping at the first error or session reset.
+    pub async fn run_script(&self, statements: Vec<String>) -> ScriptResult {
+        match self {
+            DriverSession::Postgres(session) => session.run_script(statements).await,
+        }
+    }
+
     /// Close the session, rolling back any transaction left open on it.
     pub async fn close(&self) {
         match self {
@@ -182,6 +190,7 @@ impl DriverConnection {
     /// See `PostgresDriver::stream_table_data` for callback semantics.
     /// Kept off the `DatabaseDriver` trait because the generic callback
     /// parameter makes the trait non-object-safe.
+    #[allow(clippy::too_many_arguments)] // Mirrors `PostgresDriver::stream_table_data`.
     pub async fn stream_table_data<F>(
         &self,
         table: &str,
