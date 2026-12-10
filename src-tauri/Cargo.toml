@@ -21,6 +21,8 @@ tauri-build = { version = "2", features = [] }
 # Drives the async decoder tests. They talk to the seeded dev database from
 # `dev/compose.yaml` and skip themselves when it isn't reachable.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# An in-memory credential store, so tests never touch the real keychain.
+keyring-core = { version = "1", features = ["sample"] }
 
 [dependencies]
 tauri = { version = "2", features = ["devtools"] }
@@ -38,6 +40,19 @@ tokio = { version = "1", features = ["time"] }
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
+# Connection passwords live in the OS credential store (see `secrets.rs`).
+# keyring-core is the API; each platform links only its own store.
+keyring-core = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+
+# Pure-Rust D-Bus client, so Linux builds need no libdbus headers.
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-updater = "2"

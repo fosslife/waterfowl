@@ -95,7 +95,7 @@ function ConnectionWorkspace() {
     setStatus("connecting");
 
     try {
-      // Fetch full connection config from SQLite (includes password)
+      // The saved settings; the backend reads the password from the keychain.
       const connConfig = await getConnection(id);
       if (!connConfig) {
         throw new Error("Connection not found");

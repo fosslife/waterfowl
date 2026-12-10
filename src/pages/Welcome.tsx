@@ -22,6 +22,7 @@ import {
   triggerProps,
 } from "../components/connection-menu/ConnectionMenu";
 import { getRecentConnectionIds } from "../services/connections";
+import logoImg from "../assets/logo.png";
 import styles from "./Welcome.module.css";
 
 export function Welcome() {
@@ -130,7 +131,11 @@ export function Welcome() {
         {/* Header section */}
         <div className={styles.dashboardHeader}>
           <div className={styles.headerIcon}>
-            <span className={styles.headerIconText}>WF</span>
+            <img
+              src={logoImg}
+              alt="Waterfowl"
+              className={styles.headerIconImg}
+            />
           </div>
           <div>
             <h1 className={styles.dashboardTitle}>Welcome back</h1>
@@ -192,7 +197,7 @@ export function Welcome() {
               <TipCard
                 icon={<Shield size={18} />}
                 title="Secure Connections"
-                description="All connections are stored locally with encrypted passwords."
+                description="Connections are stored locally, and their passwords in your system keychain."
               />
               <TipCard
                 icon={<Zap size={18} />}
@@ -225,9 +230,7 @@ function FirstTimeExperience() {
         {/* Icon with glow effect */}
         <div className={styles.iconContainer}>
           <div className={styles.iconGlow} />
-          <div className={styles.iconBox}>
-            <Database size={56} className={styles.icon} />
-          </div>
+          <img src={logoImg} alt="Waterfowl" className={styles.heroLogo} />
         </div>
 
         <h1 className={styles.title}>Welcome to Waterfowl</h1>

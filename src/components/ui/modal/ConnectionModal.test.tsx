@@ -10,6 +10,7 @@ import {
   saveConnection,
 } from "@services/connections";
 import type { StoredConnection } from "@services/connections";
+import { getSavedPassword } from "@services/secrets";
 
 vi.mock("@services/connections", () => ({
   getConnections: vi.fn(),
@@ -18,13 +19,15 @@ vi.mock("@services/connections", () => ({
   deleteConnection: vi.fn(),
 }));
 
+vi.mock("@services/secrets", () => ({ getSavedPassword: vi.fn() }));
+
 const SAVED: StoredConnection = {
   id: "c1",
   name: "Prod",
   host: "db.local",
   port: "5432",
   username: "postgres",
-  password: "secret",
+  password: null,
   database_name: "app",
   driver: "postgres",
   default_schema: "public",
@@ -38,9 +41,10 @@ beforeEach(() => {
   vi.mocked(getConnections).mockResolvedValue([SAVED]);
   vi.mocked(getConnection).mockResolvedValue(SAVED);
   vi.mocked(saveConnection).mockResolvedValue("c1");
+  vi.mocked(getSavedPassword).mockReset().mockResolvedValue("secret");
 });
 
-async function renderEdit({
+function renderModal({
   open = true,
   work = [OPEN_WORK],
 }: { open?: boolean; work?: string[] } = {}) {
@@ -60,9 +64,14 @@ async function renderEdit({
       </ConnectionsProvider>
     </ToastProvider>,
   );
+  return { findOpenWork, onSaved, onClose };
+}
+
+async function renderEdit(options: { open?: boolean; work?: string[] } = {}) {
+  const handlers = renderModal(options);
   // The form appears once the saved connection has loaded.
   await screen.findByDisplayValue("db.local");
-  return { findOpenWork, onSaved, onClose };
+  return handlers;
 }
 
 async function retype(label: string, value: string) {
@@ -141,5 +150,50 @@ describe("ConnectionModal when editing", () => {
 
     await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", true));
     expect(findOpenWork).not.toHaveBeenCalled();
+  });
+});
+
+describe("ConnectionModal and the saved password", () => {
+  const passwordField = () =>
+    screen.getByLabelText("Password") as HTMLInputElement;
+
+  it("fills in the password from the keychain", async () => {
+    await renderEdit();
+    expect(getSavedPassword).toHaveBeenCalledWith("c1");
+    expect(passwordField().value).toBe("secret");
+  });
+
+  it("uses a password not yet moved out of the database", async () => {
+    vi.mocked(getConnection).mockResolvedValue({
+      ...SAVED,
+      password: "legacy",
+    });
+    await renderEdit();
+    expect(getSavedPassword).not.toHaveBeenCalled();
+    expect(passwordField().value).toBe("legacy");
+  });
+
+  it("sends the unchanged password back when saving", async () => {
+    const { onSaved } = await renderEdit();
+    await retype("Connection Name (Alias)", "Production");
+    await save("Save Changes");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", false));
+    expect(saveConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "c1", password: "secret" }),
+    );
+  });
+
+  it("closes instead of showing a blank password the keychain wouldn't give", async () => {
+    vi.mocked(getSavedPassword).mockRejectedValue(
+      "Couldn't use the system keychain: locked",
+    );
+    const { onClose } = renderModal();
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(
+      await screen.findByText(/Couldn't use the system keychain: locked/),
+    ).toBeTruthy();
+    expect(saveConnection).not.toHaveBeenCalled();
   });
 });

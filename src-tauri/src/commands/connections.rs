@@ -1,9 +1,11 @@
 //! Connection management commands.
 //!
-//! Handles testing, establishing, and closing database connections.
-//! Connection CRUD is handled on the JavaScript side using SQLite.
+//! Handles testing, establishing, and closing database connections, and the
+//! saved passwords in the system keychain. The rest of a saved connection is
+//! stored on the JavaScript side, in SQLite.
 
 use crate::drivers::{DatabaseDriver, DriverConnection};
+use crate::secrets;
 use crate::state::AppState;
 use crate::types::{ConnectionConfig, SessionActivity, SessionWork};
 
@@ -18,12 +20,16 @@ pub async fn test_connection(connection: ConnectionConfig) -> Result<String, Str
 ///
 /// Replacing a live connection for the same id closes the old pool, so a
 /// reconnect can't strand one.
+///
+/// A saved connection's password comes from the keychain when `connection`
+/// doesn't carry one.
 #[tauri::command]
 pub async fn establish_connection(
     state: tauri::State<'_, AppState>,
     id: String,
     connection: ConnectionConfig,
 ) -> Result<String, String> {
+    let connection = secrets::fill_password(connection).await?;
     let driver_conn = DriverConnection::connect(&connection).await?;
 
     let replaced = state.connections.lock().unwrap().insert(id, driver_conn);
@@ -77,4 +83,24 @@ pub async fn close_connection(state: tauri::State<'_, AppState>, id: String) -> 
     }
 
     Ok(())
+}
+
+/// The password saved for a connection, or `None` if it has none. Only the
+/// edit form needs it; connecting reads it on this side.
+#[tauri::command]
+pub async fn get_connection_password(id: String) -> Result<Option<String>, String> {
+    secrets::get(id).await
+}
+
+/// Save a connection's password in the keychain. `None` or an empty password
+/// removes the saved one.
+#[tauri::command]
+pub async fn set_connection_password(id: String, password: Option<String>) -> Result<(), String> {
+    secrets::set(id, password).await
+}
+
+/// Remove a connection's saved password, if it has one.
+#[tauri::command]
+pub async fn delete_connection_password(id: String) -> Result<(), String> {
+    secrets::delete(id).await
 }

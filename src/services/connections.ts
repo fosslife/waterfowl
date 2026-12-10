@@ -5,6 +5,7 @@
  */
 
 import { getDatabase } from "./database";
+import { deleteSavedPassword, savePassword } from "./secrets";
 
 /**
  * Connection configuration stored in the database.
@@ -15,6 +16,11 @@ export interface StoredConnection {
   host: string;
   port: string;
   username: string;
+  /**
+   * A password saved in plain text by an earlier version, not yet moved to
+   * the system keychain (see `movePasswordsToKeychain`). `null` otherwise:
+   * saved passwords are read from the keychain, by `getSavedPassword`.
+   */
   password: string | null;
   database_name: string;
   driver: string;
@@ -32,6 +38,7 @@ export interface ConnectionInput {
   host: string;
   port: string;
   username: string;
+  /** Saved to the system keychain; blank or `null` removes a saved one. */
   password?: string | null;
   database_name: string;
   driver: string;
@@ -48,11 +55,17 @@ function generateId(): string {
 /**
  * Save a connection (create or update).
  * Returns the connection ID.
+ *
+ * The password goes to the system keychain, first: if the keychain refuses
+ * it, nothing is saved. The database row never holds one, and saving clears
+ * any left there by an earlier version.
  */
 export async function saveConnection(input: ConnectionInput): Promise<string> {
   const db = await getDatabase();
   const id = input.id || generateId();
   const now = new Date().toISOString();
+
+  await savePassword(id, input.password ?? null);
 
   // Check if exists for update vs insert
   const existing = await db.select<{ id: string }[]>(
@@ -72,7 +85,7 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
         input.host,
         input.port,
         input.username,
-        input.password ?? null,
+        null,
         input.database_name,
         input.driver,
         input.default_schema,
@@ -92,7 +105,7 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
         input.host,
         input.port,
         input.username,
-        input.password ?? null,
+        null,
         input.database_name,
         input.driver,
         input.default_schema,
@@ -132,11 +145,21 @@ export async function getConnection(
 
 /**
  * Delete a connection by ID.
- * Also removes usage tracking (via CASCADE).
+ * Also removes usage tracking (via CASCADE) and its saved password.
+ *
+ * The password goes last, and failing to remove it doesn't fail the delete:
+ * without a keychain (a Linux desktop with no Secret Service) the connection
+ * must still be deletable, and a password filed under an id nothing uses any
+ * more is harmless.
  */
 export async function deleteConnection(id: string): Promise<void> {
   const db = await getDatabase();
   await db.execute("DELETE FROM connections WHERE id = ?", [id]);
+  try {
+    await deleteSavedPassword(id);
+  } catch (e) {
+    console.error(`Couldn't remove the saved password of connection ${id}:`, e);
+  }
 }
 
 /**

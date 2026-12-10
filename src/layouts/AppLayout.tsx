@@ -17,6 +17,7 @@ import {
   useConnectionMenu,
   triggerProps,
 } from "../components/connection-menu/ConnectionMenu";
+import logoImg from "../assets/logo.png";
 import styles from "./AppLayout.module.css";
 
 /** How the open connection workspace is doing. */
@@ -68,9 +69,13 @@ export function AppLayout() {
     <div className={styles.layout}>
       <aside className={clsx(styles.sidebar, isCollapsed && styles.collapsed)}>
         <div className={styles.brand}>
-          <NavLink to="/" className={styles.logo} onClick={guardedClick("/")}>
-            <span className={styles.logoText}>WF</span>
-            <div className={styles.logoPulse} />
+          <NavLink
+            to="/"
+            className={styles.logo}
+            onClick={guardedClick("/")}
+            aria-label="Waterfowl home"
+          >
+            <img src={logoImg} alt="Waterfowl" className={styles.logoImg} />
           </NavLink>
           {!isCollapsed && <span className={styles.brandName}>Waterfowl</span>}
 

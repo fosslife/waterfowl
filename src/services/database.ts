@@ -5,21 +5,33 @@
  */
 
 import Database from "@tauri-apps/plugin-sql";
+import { movePasswordsToKeychain } from "./secrets";
 
 const DB_NAME = "sqlite:waterfowl.db";
 
-let db: Database | null = null;
+let db: Promise<Database> | null = null;
 
 /**
- * Get the database instance, initializing if needed.
+ * Get the database instance, initializing if needed. Callers that arrive
+ * while it is still initializing wait for the same initialization, so nobody
+ * sees the database before its migrations have run.
  */
-export async function getDatabase(): Promise<Database> {
+export function getDatabase(): Promise<Database> {
   if (!db) {
-    console.log("intializing db with migrations");
-    db = await Database.load(DB_NAME);
-    await runMigrations(db);
+    db = initialize().catch((e) => {
+      // Let the next caller try again rather than fail forever.
+      db = null;
+      throw e;
+    });
   }
   return db;
+}
+
+async function initialize(): Promise<Database> {
+  const database = await Database.load(DB_NAME);
+  await runMigrations(database);
+  await movePasswordsToKeychain(database);
+  return database;
 }
 
 /**

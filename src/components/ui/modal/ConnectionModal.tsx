@@ -23,6 +23,7 @@ import {
   getConnection,
   StoredConnection,
 } from "@services/connections";
+import { getSavedPassword } from "@services/secrets";
 import styles from "./ConnectionModal.module.css";
 
 export type ConnectionModalMode =
@@ -52,13 +53,13 @@ const INITIAL_FORM_DATA: FormData = {
   default_schema: "public",
 };
 
-function fromStored(conn: StoredConnection): FormData {
+function fromStored(conn: StoredConnection, password: string | null): FormData {
   return {
     name: conn.name,
     host: conn.host,
     port: conn.port,
     user: conn.username,
-    password: conn.password || "",
+    password: password ?? "",
     database: conn.database_name,
     driver: conn.driver,
     default_schema: conn.default_schema || "public",
@@ -174,14 +175,20 @@ export function ConnectionModal({
     let cancelled = false;
     setIsFetching(true);
     getConnection(sourceId)
-      .then((conn) => {
+      .then(async (conn) => {
         if (cancelled) return;
         if (!conn) {
           toast.error("That connection no longer exists");
           onClose();
           return;
         }
-        const loaded = fromStored(conn);
+        // The password is in the system keychain, unless it is one an
+        // earlier version saved that hasn't been moved there yet. If the
+        // keychain can't be read this fails, rather than showing a blank
+        // password that saving would write back over the real one.
+        const password = conn.password ?? (await getSavedPassword(conn.id));
+        if (cancelled) return;
+        const loaded = fromStored(conn, password);
         if (kind === "duplicate") {
           setFormData({ ...loaded, name: `${loaded.name} (copy)` });
         } else {

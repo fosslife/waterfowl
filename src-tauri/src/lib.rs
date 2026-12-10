@@ -5,6 +5,7 @@
 //!
 //! - `types.rs` - Shared data structures (ConnectionConfig, QueryResult, etc.)
 //! - `state.rs` - Application state management
+//! - `secrets.rs` - Connection passwords in the OS keychain
 //! - `commands/` - Tauri command handlers
 //!   - `connections.rs` - Connection CRUD operations
 //!   - `queries.rs` - Query execution and schema introspection
@@ -20,6 +21,7 @@
 mod commands;
 mod drivers;
 mod exporters;
+mod secrets;
 mod sql;
 mod state;
 mod types;
@@ -47,6 +49,9 @@ pub fn run() {
             commands::establish_connection,
             commands::close_connection,
             commands::sessions_with_open_work,
+            commands::get_connection_password,
+            commands::set_connection_password,
+            commands::delete_connection_password,
             // Query commands
             commands::get_schemas,
             commands::get_tables,
