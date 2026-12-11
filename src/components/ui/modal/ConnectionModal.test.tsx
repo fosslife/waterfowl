@@ -11,6 +11,7 @@ import {
 } from "@services/connections";
 import type { StoredConnection } from "@services/connections";
 import { getPasswordStorage, getSavedPassword } from "@services/secrets";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
 vi.mock("@services/connections", () => ({
   getConnections: vi.fn(),
@@ -18,6 +19,8 @@ vi.mock("@services/connections", () => ({
   saveConnection: vi.fn(),
   deleteConnection: vi.fn(),
 }));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
 vi.mock("@services/secrets", () => ({
   getSavedPassword: vi.fn(),
@@ -34,6 +37,8 @@ const SAVED: StoredConnection = {
   database_name: "app",
   driver: "postgres",
   default_schema: "public",
+  ssl_mode: "prefer",
+  ssl_root_cert: null,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 };
@@ -222,5 +227,90 @@ describe("ConnectionModal without a system keychain", () => {
     await renderEdit();
     await waitFor(() => expect(getPasswordStorage).toHaveBeenCalled());
     expect(screen.queryByText(/No system keychain/)).toBeNull();
+  });
+});
+
+describe("ConnectionModal TLS settings", () => {
+  const CA_LABEL = "CA Certificate File (optional)";
+  const chooseMode = (mode: string) =>
+    userEvent.selectOptions(screen.getByLabelText("TLS Mode"), mode);
+
+  it("asks for a CA file only in the verifying modes", async () => {
+    await renderEdit();
+    expect((screen.getByLabelText("TLS Mode") as HTMLSelectElement).value).toBe(
+      "prefer",
+    );
+    expect(screen.queryByLabelText(CA_LABEL)).toBeNull();
+
+    await chooseMode("require");
+    expect(screen.queryByLabelText(CA_LABEL)).toBeNull();
+    await chooseMode("verify-ca");
+    expect(screen.getByLabelText(CA_LABEL)).toBeTruthy();
+    await chooseMode("verify-full");
+    expect(screen.getByLabelText(CA_LABEL)).toBeTruthy();
+  });
+
+  it("reconnects when the TLS mode changes", async () => {
+    const { findOpenWork } = await renderEdit();
+    await chooseMode("verify-full");
+    await save("Save Changes");
+
+    expect(findOpenWork).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(new RegExp(OPEN_WORK))).toBeTruthy();
+  });
+
+  it("saves the mode and the CA file", async () => {
+    const { onSaved } = await renderEdit({ open: false });
+    await chooseMode("verify-ca");
+    await userEvent.type(screen.getByLabelText(CA_LABEL), " /certs/ca.pem ");
+    await save("Save Changes");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", true));
+    expect(saveConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ssl_mode: "verify-ca",
+        ssl_root_cert: "/certs/ca.pem",
+      }),
+    );
+  });
+
+  it("fills in the CA file chosen in the file dialog", async () => {
+    vi.mocked(openFileDialog).mockResolvedValue("/Users/me/rds-ca.pem");
+    await renderEdit();
+    await chooseMode("verify-full");
+    await userEvent.click(screen.getByRole("button", { name: /Browse/ }));
+
+    await waitFor(() =>
+      expect((screen.getByLabelText(CA_LABEL) as HTMLInputElement).value).toBe(
+        "/Users/me/rds-ca.pem",
+      ),
+    );
+  });
+
+  it("doesn't keep a CA file the mode wouldn't use", async () => {
+    vi.mocked(getConnection).mockResolvedValue({
+      ...SAVED,
+      ssl_mode: "verify-full",
+      ssl_root_cert: "/certs/ca.pem",
+    });
+    const { onSaved } = await renderEdit({ open: false });
+    expect((screen.getByLabelText(CA_LABEL) as HTMLInputElement).value).toBe(
+      "/certs/ca.pem",
+    );
+
+    await chooseMode("require");
+    await save("Save Changes");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    expect(saveConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ ssl_mode: "require", ssl_root_cert: null }),
+    );
+  });
+
+  it("has no TLS settings for a Unix socket", async () => {
+    await renderEdit();
+    await retype("Host", "/var/run/postgresql");
+    expect(screen.queryByLabelText("TLS Mode")).toBeNull();
+    expect(screen.getByText(/don't use TLS/)).toBeTruthy();
   });
 });

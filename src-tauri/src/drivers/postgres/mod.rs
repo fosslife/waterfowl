@@ -80,12 +80,13 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// followed by a message that hid the cause. A single attempt fails fast with
 /// the real error, and the timeout bounds an unreachable host.
 async fn probe(config: &ConnectionConfig, url: &str) -> Result<(), String> {
+    check_ca_file(config)?;
     match tokio::time::timeout(CONNECT_TIMEOUT, sqlx::PgConnection::connect(url)).await {
         Ok(Ok(conn)) => {
             let _ = conn.close().await;
             Ok(())
         }
-        Ok(Err(e)) => Err(e.to_string()),
+        Ok(Err(e)) => Err(explain_tls_error(config, e.to_string())),
         Err(_) => Err(format!(
             "Timed out after {}s connecting to {}:{}. Check the host and port, \
              and that the server is reachable from this machine.",
@@ -94,6 +95,45 @@ async fn probe(config: &ConnectionConfig, url: &str) -> Result<(), String> {
             config.port
         )),
     }
+}
+
+/// Fail early, and say why, when the CA file can't be read. sqlx reads it
+/// only once the server has agreed to TLS, and then reports just the OS
+/// error ("No such file or directory"), without saying which file.
+fn check_ca_file(config: &ConnectionConfig) -> Result<(), String> {
+    match config.ca_file() {
+        Some(path) => std::fs::File::open(path)
+            .map(drop)
+            .map_err(|e| format!("Can't read the CA certificate file {path}: {e}")),
+        None => Ok(()),
+    }
+}
+
+/// Add what to do about a TLS failure to sqlx's message for it.
+fn explain_tls_error(config: &ConnectionConfig, error: String) -> String {
+    let hint = if error.contains("server does not support TLS") {
+        "The server doesn't accept encrypted connections. Enable TLS on the \
+         server, or set the TLS mode to Prefer or Disable."
+    } else if error.contains("UnknownIssuer") {
+        if config.ca_file().is_some() {
+            "The server's certificate isn't signed by the CA certificate \
+             file chosen, nor by a public CA."
+        } else {
+            "The server's certificate isn't signed by a public CA. Choose \
+             the CA certificate file your provider or administrator gives \
+             out, or set the TLS mode to Require to encrypt without checking \
+             the certificate."
+        }
+    } else if error.contains("not valid for name") || error.contains("NotValidForName") {
+        "The server's certificate doesn't name this host. Connect using a \
+         host name the certificate lists, or set the TLS mode to Verify CA \
+         to skip the host name check."
+    } else if error.contains("certificate expired") || error.contains("Expired") {
+        "The server's certificate has expired."
+    } else {
+        return error;
+    };
+    format!("{error}. {hint}")
 }
 
 /// Maps a Postgres `udt_name` (uppercased) to the SQL type name suitable for
@@ -715,6 +755,8 @@ mod tests {
             database: "postgres".to_string(),
             driver: "postgres".to_string(),
             default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
         }
     }
 
@@ -788,6 +830,8 @@ mod dev_database_tests {
             database: "waterfowl_test".to_string(),
             driver: "postgres".to_string(),
             default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
         };
         // The pool connects lazily, so query through it before dropping the
         // role: that proves the pool's own logins work, not just the probe.
@@ -820,6 +864,8 @@ mod dev_database_tests {
             database: "waterfowl_test".to_string(),
             driver: "postgres".to_string(),
             default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
         }
     }
 
@@ -919,5 +965,73 @@ mod dev_database_tests {
             .expect("next query stalled behind the truncated result")
             .expect("SELECT 1");
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use crate::types::SslMode;
+
+    fn config(mode: SslMode, ca: Option<&str>) -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "t".into(),
+            host: "db.example.com".into(),
+            port: "5432".into(),
+            user: "postgres".into(),
+            password: None,
+            database: "postgres".into(),
+            driver: "postgres".into(),
+            default_schema: "public".into(),
+            ssl_mode: mode,
+            ssl_root_cert: ca.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_missing_ca_file_is_named() {
+        let err = check_ca_file(&config(SslMode::VerifyFull, Some("/nope/ca.pem"))).unwrap_err();
+        assert!(err.contains("/nope/ca.pem"), "{err}");
+        // Not read at all when the mode doesn't verify.
+        assert!(check_ca_file(&config(SslMode::Require, Some("/nope/ca.pem"))).is_ok());
+    }
+
+    /// The messages are what sqlx and rustls gave against a real server.
+    #[test]
+    fn tls_failures_say_what_to_do() {
+        let cases = [
+            (
+                config(SslMode::Require, None),
+                "error occurred while attempting to establish a TLS connection: server does not support TLS",
+                "set the TLS mode to Prefer",
+            ),
+            (
+                config(SslMode::VerifyCa, None),
+                "error communicating with database: invalid peer certificate: UnknownIssuer",
+                "Choose the CA certificate file",
+            ),
+            (
+                config(SslMode::VerifyCa, Some("/ca.pem")),
+                "error communicating with database: invalid peer certificate: UnknownIssuer",
+                "isn't signed by the CA certificate file chosen",
+            ),
+            (
+                config(SslMode::VerifyFull, Some("/ca.pem")),
+                "error communicating with database: invalid peer certificate: certificate not valid \
+                 for name \"127.0.0.1\"; certificate is only valid for DnsName(\"localhost\")",
+                "set the TLS mode to Verify CA",
+            ),
+        ];
+        for (config, error, hint) in cases {
+            let explained = explain_tls_error(&config, error.to_string());
+            assert!(explained.starts_with(error), "{explained}");
+            assert!(explained.contains(hint), "{explained}");
+        }
+        let other = "password authentication failed for user \"postgres\"";
+        assert_eq!(
+            explain_tls_error(&config(SslMode::Require, None), other.into()),
+            other
+        );
     }
 }

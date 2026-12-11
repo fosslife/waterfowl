@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   Database,
   Server,
@@ -12,6 +13,8 @@ import {
   Copy,
   Info,
   AlertTriangle,
+  ShieldCheck,
+  FolderOpen,
 } from "lucide-react";
 import { Button } from "@components/ui/button/Button";
 import { Input } from "@components/ui/input/Input";
@@ -22,6 +25,7 @@ import {
   saveConnection,
   getConnection,
   StoredConnection,
+  type SslMode,
 } from "@services/connections";
 import {
   getPasswordStorage,
@@ -44,7 +48,43 @@ interface FormData {
   database: string;
   driver: string;
   default_schema: string;
+  ssl_mode: SslMode;
+  ssl_root_cert: string;
 }
+
+const SSL_MODES: { value: SslMode; label: string; hint: string }[] = [
+  {
+    value: "disable",
+    label: "Disable",
+    hint: "Never encrypts. Only for servers on this machine or a network you trust.",
+  },
+  {
+    value: "prefer",
+    label: "Prefer",
+    hint: "Encrypts if the server offers TLS, and silently connects without it if not. The certificate isn't checked.",
+  },
+  {
+    value: "require",
+    label: "Require",
+    hint: "Always encrypts, but accepts any certificate, so it can't tell the real server from an impostor.",
+  },
+  {
+    value: "verify-ca",
+    label: "Verify CA",
+    hint: "Always encrypts, and the certificate must be signed by a trusted CA.",
+  },
+  {
+    value: "verify-full",
+    label: "Verify Full",
+    hint: "Always encrypts, the certificate must be signed by a trusted CA, and it must name this host. The safest.",
+  },
+];
+
+const verifies = (mode: SslMode) =>
+  mode === "verify-ca" || mode === "verify-full";
+
+/** A Unix socket directory, where TLS doesn't apply. */
+const isSocket = (host: string) => host.trim().startsWith("/");
 
 const INITIAL_FORM_DATA: FormData = {
   name: "My Postgres",
@@ -55,6 +95,8 @@ const INITIAL_FORM_DATA: FormData = {
   database: "postgres",
   driver: "postgres",
   default_schema: "public",
+  ssl_mode: "prefer",
+  ssl_root_cert: "",
 };
 
 function fromStored(conn: StoredConnection, password: string | null): FormData {
@@ -67,6 +109,8 @@ function fromStored(conn: StoredConnection, password: string | null): FormData {
     database: conn.database_name,
     driver: conn.driver,
     default_schema: conn.default_schema || "public",
+    ssl_mode: conn.ssl_mode || "prefer",
+    ssl_root_cert: conn.ssl_root_cert ?? "",
   };
 }
 
@@ -81,7 +125,9 @@ function endpointChanged(a: FormData, b: FormData): boolean {
     a.user !== b.user ||
     a.password !== b.password ||
     a.database !== b.database ||
-    a.driver !== b.driver
+    a.driver !== b.driver ||
+    a.ssl_mode !== b.ssl_mode ||
+    a.ssl_root_cert !== b.ssl_root_cert
   );
 }
 
@@ -254,10 +300,39 @@ export function ConnectionModal({
   const copy = COPY[mode.kind];
   const HeaderIcon = HEADER_ICON[mode.kind];
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleChange = (
+    e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>,
+  ) => {
     setFormData((prev) => ({ ...prev, [e.target.id]: e.target.value }));
     setReconnectWarning(null);
   };
+
+  const chooseCaFile = async () => {
+    try {
+      const path = await openFileDialog({
+        title: "Choose a CA certificate file",
+        multiple: false,
+        directory: false,
+      });
+      if (typeof path === "string") {
+        setFormData((prev) => ({ ...prev, ssl_root_cert: path }));
+        setReconnectWarning(null);
+      }
+    } catch (e) {
+      console.error("Failed to choose a CA file:", e);
+      toast.error(`Couldn't open the file chooser: ${e}`);
+    }
+  };
+
+  // The CA file only means something to the verifying modes; don't keep one
+  // the connection wouldn't use.
+  const tls = {
+    ssl_mode: formData.ssl_mode,
+    ssl_root_cert: verifies(formData.ssl_mode)
+      ? formData.ssl_root_cert.trim() || null
+      : null,
+  };
+  const modeHint = SSL_MODES.find((m) => m.value === formData.ssl_mode)?.hint;
 
   const handleTestConnection = async () => {
     setIsTesting(true);
@@ -272,6 +347,7 @@ export function ConnectionModal({
           database: formData.database,
           driver: formData.driver,
           default_schema: formData.default_schema,
+          ...tls,
         },
       });
       toast.success(
@@ -310,6 +386,7 @@ export function ConnectionModal({
         database_name: formData.database,
         driver: formData.driver,
         default_schema: formData.default_schema,
+        ...tls,
       });
       await refreshConnections();
       toast.success(copy.saved);
@@ -379,9 +456,10 @@ export function ConnectionModal({
                   <div className={styles.notice}>
                     <Info size={14} className={styles.noticeIcon} />
                     <span>
-                      This connection is open. Changing the host, port, database
-                      or credentials reconnects it when you save: open tabs
-                      close and any uncommitted transaction is rolled back.
+                      This connection is open. Changing the host, port,
+                      database, credentials or TLS settings reconnects it when
+                      you save: open tabs close and any uncommitted transaction
+                      is rolled back.
                     </span>
                   </div>
                 )
@@ -484,6 +562,76 @@ export function ConnectionModal({
                       next time Waterfowl starts.
                     </span>
                   </div>
+                )}
+              </div>
+
+              <div className={styles.card}>
+                <div className={styles.cardHeader}>
+                  <div className={styles.cardIconWrapper}>
+                    <ShieldCheck size={14} className={styles.cardIcon} />
+                  </div>
+                  <h3 className={styles.cardTitle}>Security</h3>
+                </div>
+                {isSocket(formData.host) ? (
+                  <p className={styles.hint}>
+                    Connections over a Unix socket stay on this machine and
+                    don't use TLS.
+                  </p>
+                ) : (
+                  <>
+                    <div className={styles.field}>
+                      <label htmlFor="ssl_mode" className={styles.fieldLabel}>
+                        TLS Mode
+                      </label>
+                      <select
+                        id="ssl_mode"
+                        className={styles.select}
+                        value={formData.ssl_mode}
+                        onChange={handleChange}
+                        aria-describedby="ssl_mode_hint"
+                      >
+                        {SSL_MODES.map((m) => (
+                          <option key={m.value} value={m.value}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                      <p id="ssl_mode_hint" className={styles.hint}>
+                        {modeHint}
+                      </p>
+                    </div>
+                    {verifies(formData.ssl_mode) && (
+                      <div className={styles.field}>
+                        <div className={styles.fileRow}>
+                          <Input
+                            id="ssl_root_cert"
+                            label="CA Certificate File (optional)"
+                            placeholder="/path/to/ca.pem"
+                            autoComplete="off"
+                            spellCheck={false}
+                            value={formData.ssl_root_cert}
+                            onChange={handleChange}
+                            aria-describedby="ssl_root_cert_hint"
+                          />
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            onClick={chooseCaFile}
+                            title="Choose a CA certificate file"
+                          >
+                            <FolderOpen size={14} />
+                            Browse
+                          </Button>
+                        </div>
+                        <p id="ssl_root_cert_hint" className={styles.hint}>
+                          A PEM file. Leave empty if the server's certificate is
+                          signed by a public CA, such as Let's Encrypt. Some
+                          managed databases, such as Amazon RDS, Cloud SQL and
+                          Supabase, use their own CA and give out its file.
+                        </p>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </form>

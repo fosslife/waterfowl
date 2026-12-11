@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { deleteConnection, saveConnection } from "./connections";
+import {
+  deleteConnection,
+  saveConnection,
+  type ConnectionInput,
+} from "./connections";
 import { getDatabase } from "./database";
 import { deleteSavedPassword, savePassword } from "./secrets";
 
@@ -23,7 +27,9 @@ const INPUT = {
   database_name: "app",
   driver: "postgres",
   default_schema: "public",
-};
+  ssl_mode: "prefer",
+  ssl_root_cert: null,
+} satisfies ConnectionInput;
 
 /** Every value written to the database, across all statements. */
 const writtenValues = () =>
@@ -64,6 +70,32 @@ describe("saveConnection", () => {
   it("removes the saved password when saved without one", async () => {
     await saveConnection({ ...INPUT, id: "c1", password: null });
     expect(savePassword).toHaveBeenCalledWith("c1", null);
+  });
+
+  it("saves the TLS settings, inserting and updating", async () => {
+    const tls = {
+      ssl_mode: "verify-full",
+      ssl_root_cert: "/certs/ca.pem",
+    } as const;
+    await saveConnection({ ...INPUT, ...tls });
+    db.select.mockResolvedValue([{ id: "c1" }]);
+    await saveConnection({ ...INPUT, ...tls, id: "c1" });
+
+    const [[insert, inserted], [update, updated]] = db.execute.mock.calls;
+    for (const [sql, params] of [
+      [insert, inserted],
+      [update, updated],
+    ]) {
+      // Each column lines up with its value.
+      const columns = /INSERT/.test(sql)
+        ? sql
+            .match(/\(([^)]*)\)/)[1]
+            .split(",")
+            .map((c: string) => c.trim())
+        : [...sql.matchAll(/(\w+) = \?/g)].map((m) => m[1]);
+      expect(params[columns.indexOf("ssl_mode")]).toBe("verify-full");
+      expect(params[columns.indexOf("ssl_root_cert")]).toBe("/certs/ca.pem");
+    }
   });
 
   it("saves nothing when the keychain refuses the password", async () => {

@@ -97,4 +97,12 @@ const MIGRATIONS = [
       );
     `,
   },
+  {
+    // 'prefer' is what every connection did before it could be chosen.
+    name: "002_connection_tls",
+    sql: `
+      ALTER TABLE connections ADD COLUMN ssl_mode TEXT NOT NULL DEFAULT 'prefer';
+      ALTER TABLE connections ADD COLUMN ssl_root_cert TEXT;
+    `,
+  },
 ];

@@ -14,21 +14,83 @@ pub struct ConnectionConfig {
     pub driver: String,
     #[serde(default = "default_schema")]
     pub default_schema: String,
+    #[serde(default)]
+    pub ssl_mode: SslMode,
+    /// A PEM file of CA certificates to trust, besides the built-in roots.
+    /// Only used by the verifying modes.
+    #[serde(default)]
+    pub ssl_root_cert: Option<String>,
 }
 
 fn default_schema() -> String {
     "public".to_string()
 }
 
+/// How a connection uses TLS. Named and behaving like libpq's `sslmode`,
+/// except that `require` never checks the certificate, even with a CA file
+/// (sqlx doesn't), and there is no `allow` (sqlx treats it as `disable`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SslMode {
+    /// Never encrypt.
+    Disable,
+    /// Encrypt if the server offers TLS, otherwise connect without it. The
+    /// certificate isn't checked. What every connection did before this
+    /// setting existed.
+    #[default]
+    Prefer,
+    /// Always encrypt, but accept any certificate.
+    Require,
+    /// Always encrypt, and the certificate must be signed by a trusted CA.
+    VerifyCa,
+    /// As `VerifyCa`, and the certificate must also name the host connected to.
+    VerifyFull,
+}
+
+impl SslMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            SslMode::Disable => "disable",
+            SslMode::Prefer => "prefer",
+            SslMode::Require => "require",
+            SslMode::VerifyCa => "verify-ca",
+            SslMode::VerifyFull => "verify-full",
+        }
+    }
+
+    /// Whether the server certificate is checked, and so whether a CA file
+    /// means anything.
+    pub fn verifies(self) -> bool {
+        matches!(self, SslMode::VerifyCa | SslMode::VerifyFull)
+    }
+}
+
 impl ConnectionConfig {
-    /// Builds a connection URL for the database.
+    /// Whether the host is a Unix socket directory rather than a server.
+    pub fn is_socket(&self) -> bool {
+        self.host.trim().starts_with('/')
+    }
+
+    /// The CA file to trust, when the TLS mode uses one.
+    pub fn ca_file(&self) -> Option<&str> {
+        self.ssl_root_cert
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty() && self.ssl_mode.verifies() && !self.is_socket())
+    }
+
     /// The `postgres://` URL for this connection.
     ///
     /// Every part a user types is percent-encoded: interpolated raw, a password
     /// containing `/`, `#`, `?` or `@` split the URL in the wrong place and the
     /// connection failed, or went to the wrong host. sqlx decodes the parts
     /// again when it parses the URL, and still applies `.pgpass` and the `PG*`
-    /// environment variables the way it always did.
+    /// environment variables the way it always did, except `PGSSLMODE`: the
+    /// connection's own TLS mode always wins.
+    ///
+    /// A Unix socket never uses TLS, whatever the mode says. Postgres doesn't
+    /// offer it there, so sqlx would fail every mode from `require` up, where
+    /// libpq simply connects.
     pub fn to_connection_url(&self) -> String {
         let mut url = format!("postgres://{}", encode_url_part(&self.user));
         if let Some(password) = self.password.as_deref().filter(|p| !p.is_empty()) {
@@ -41,6 +103,17 @@ impl ConnectionConfig {
         url.push_str(self.port.trim());
         url.push('/');
         url.push_str(&encode_url_part(&self.database));
+        let mode = if self.is_socket() {
+            SslMode::Disable
+        } else {
+            self.ssl_mode
+        };
+        url.push_str("?sslmode=");
+        url.push_str(mode.as_str());
+        if let Some(ca) = self.ca_file() {
+            url.push_str("&sslrootcert=");
+            url.push_str(&encode_url_part(ca));
+        }
         url
     }
 }
@@ -314,6 +387,8 @@ mod tests {
             database: database.to_string(),
             driver: "postgres".to_string(),
             default_schema: "public".to_string(),
+            ssl_mode: SslMode::default(),
+            ssl_root_cert: None,
         }
     }
 
@@ -365,5 +440,82 @@ mod tests {
                 .map(|p| p.to_string_lossy().into_owned()),
             Some("/var/run/postgresql".to_string())
         );
+    }
+
+    fn with_tls(host: &str, mode: SslMode, ca: Option<&str>) -> ConnectionConfig {
+        ConnectionConfig {
+            ssl_mode: mode,
+            ssl_root_cert: ca.map(str::to_string),
+            ..config(host, "postgres", None, "postgres")
+        }
+    }
+
+    /// The CA file sqlx will read, from the options' `Debug` (there is no
+    /// getter).
+    fn parsed_ca(options: &PgConnectOptions) -> Option<String> {
+        let debug = format!("{options:?}");
+        let start =
+            debug.find("ssl_root_cert: Some(File(\"")? + "ssl_root_cert: Some(File(\"".len();
+        let len = debug[start..].find("\")")?;
+        Some(debug[start..start + len].to_string())
+    }
+
+    #[test]
+    fn every_mode_reaches_sqlx() {
+        for (mode, expected) in [
+            (SslMode::Disable, "Disable"),
+            (SslMode::Prefer, "Prefer"),
+            (SslMode::Require, "Require"),
+            (SslMode::VerifyCa, "VerifyCa"),
+            (SslMode::VerifyFull, "VerifyFull"),
+        ] {
+            let options = parse(&with_tls("db.example.com", mode, None));
+            assert_eq!(format!("{:?}", options.get_ssl_mode()), expected);
+        }
+    }
+
+    #[test]
+    fn modes_serialize_like_libpq() {
+        let json = serde_json::to_string(&[SslMode::VerifyCa, SslMode::VerifyFull]).unwrap();
+        assert_eq!(json, r#"["verify-ca","verify-full"]"#);
+    }
+
+    #[test]
+    fn a_config_without_tls_settings_prefers_tls() {
+        let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "name": "old", "host": "db", "port": "5432", "user": "u",
+            "database": "d", "driver": "postgres",
+        }))
+        .unwrap();
+        assert_eq!(config.ssl_mode, SslMode::Prefer);
+        assert_eq!(format!("{:?}", parse(&config).get_ssl_mode()), "Prefer");
+    }
+
+    #[test]
+    fn ca_file_survives_the_url() {
+        let path = "/Users/me/certs/rds ca#1?.pem";
+        let options = parse(&with_tls("db.example.com", SslMode::VerifyFull, Some(path)));
+        assert_eq!(parsed_ca(&options).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn ca_file_is_left_out_unless_the_mode_verifies() {
+        for mode in [SslMode::Disable, SslMode::Prefer, SslMode::Require] {
+            let options = parse(&with_tls("db.example.com", mode, Some("/ca.pem")));
+            assert_eq!(parsed_ca(&options), None, "{mode:?}");
+        }
+        let options = parse(&with_tls("db.example.com", SslMode::VerifyCa, Some("  ")));
+        assert_eq!(parsed_ca(&options), None);
+    }
+
+    #[test]
+    fn a_socket_never_uses_tls() {
+        let options = parse(&with_tls(
+            "/var/run/postgresql",
+            SslMode::VerifyFull,
+            Some("/ca.pem"),
+        ));
+        assert_eq!(format!("{:?}", options.get_ssl_mode()), "Disable");
+        assert_eq!(parsed_ca(&options), None);
     }
 }

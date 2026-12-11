@@ -35,6 +35,8 @@ const stored = (id: string, name: string): StoredConnection => ({
   database_name: "app",
   driver: "postgres",
   default_schema: "public",
+  ssl_mode: "prefer",
+  ssl_root_cert: null,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 });

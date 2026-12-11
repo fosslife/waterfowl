@@ -497,6 +497,8 @@ mod dev_database_tests {
             database: "waterfowl_test".to_string(),
             driver: "postgres".to_string(),
             default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
         };
         match PostgresDriver::connect(&config).await {
             Ok(driver) => Some(driver),
@@ -616,6 +618,8 @@ mod foreign_key_tests {
             database: "waterfowl_test".to_string(),
             driver: "postgres".to_string(),
             default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
         };
         match PostgresDriver::connect(&config).await {
             Ok(driver) => Some(driver),

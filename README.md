@@ -26,7 +26,8 @@ Grab the latest build for your platform from the
 
 | Platform              | File                          |
 | --------------------- | ----------------------------- |
-| macOS (Apple Silicon) | `.dmg`                        |
+| macOS (Apple Silicon) | `_aarch64.dmg`                |
+| macOS (Intel)         | `_x64.dmg`                    |
 | Windows               | `.msi` or `.exe`              |
 | Linux                 | `.AppImage`, `.deb` or `.rpm` |
 

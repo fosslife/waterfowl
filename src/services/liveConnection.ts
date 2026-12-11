@@ -45,6 +45,8 @@ export function establishLive(id: string, config: StoredConnection) {
         database: config.database_name,
         driver: config.driver,
         default_schema: config.default_schema,
+        ssl_mode: config.ssl_mode,
+        ssl_root_cert: config.ssl_root_cert,
       },
     }),
   );

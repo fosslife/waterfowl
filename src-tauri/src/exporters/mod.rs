@@ -94,6 +94,8 @@ mod tests {
             database: "waterfowl_test".to_string(),
             driver: "postgres".to_string(),
             default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
         }
     }
 

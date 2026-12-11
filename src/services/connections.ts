@@ -8,6 +8,13 @@ import { getDatabase } from "./database";
 import { deleteSavedPassword, savePassword } from "./secrets";
 
 /**
+ * How a connection uses TLS, as libpq's `sslmode` (see `SslMode` in
+ * `src-tauri/src/types.rs` for how sqlx differs).
+ */
+export type SslMode =
+  "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
+
+/**
  * Connection configuration stored in the database.
  */
 export interface StoredConnection {
@@ -25,6 +32,9 @@ export interface StoredConnection {
   database_name: string;
   driver: string;
   default_schema: string;
+  ssl_mode: SslMode;
+  /** CA certificate file to trust; only used by the verifying modes. */
+  ssl_root_cert: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -43,6 +53,8 @@ export interface ConnectionInput {
   database_name: string;
   driver: string;
   default_schema: string;
+  ssl_mode: SslMode;
+  ssl_root_cert: string | null;
 }
 
 /**
@@ -78,7 +90,8 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
     await db.execute(
       `UPDATE connections SET
         name = ?, host = ?, port = ?, username = ?, password = ?,
-        database_name = ?, driver = ?, default_schema = ?, updated_at = ?
+        database_name = ?, driver = ?, default_schema = ?, ssl_mode = ?,
+        ssl_root_cert = ?, updated_at = ?
       WHERE id = ?`,
       [
         input.name,
@@ -89,6 +102,8 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
         input.database_name,
         input.driver,
         input.default_schema,
+        input.ssl_mode,
+        input.ssl_root_cert,
         now,
         id,
       ],
@@ -97,8 +112,9 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
     // Insert
     await db.execute(
       `INSERT INTO connections 
-        (id, name, host, port, username, password, database_name, driver, default_schema, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, name, host, port, username, password, database_name, driver,
+         default_schema, ssl_mode, ssl_root_cert, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.name,
@@ -109,6 +125,8 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
         input.database_name,
         input.driver,
         input.default_schema,
+        input.ssl_mode,
+        input.ssl_root_cert,
         now,
         now,
       ],
