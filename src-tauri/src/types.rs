@@ -20,6 +20,13 @@ pub struct ConnectionConfig {
     /// Only used by the verifying modes.
     #[serde(default)]
     pub ssl_root_cert: Option<String>,
+    /// Start every session read-only, so the server refuses writes from the
+    /// grid and the SQL editor alike. A guard against mistakes, not a
+    /// permission: `SET default_transaction_read_only = off` (or `BEGIN READ
+    /// WRITE`) in the editor still turns it off for that session. Only a
+    /// role without write privileges stops someone on purpose.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 fn default_schema() -> String {
@@ -113,6 +120,13 @@ impl ConnectionConfig {
         if let Some(ca) = self.ca_file() {
             url.push_str("&sslrootcert=");
             url.push_str(&encode_url_part(ca));
+        }
+        if self.read_only {
+            // Sent in the startup packet, so it is the session's own default:
+            // `RESET ALL` and `DISCARD ALL` come back to it, and an editor
+            // session that reconnects gets it again.
+            url.push_str("&options=");
+            url.push_str(&encode_url_part("-c default_transaction_read_only=on"));
         }
         url
     }
@@ -389,6 +403,7 @@ mod tests {
             default_schema: "public".to_string(),
             ssl_mode: SslMode::default(),
             ssl_root_cert: None,
+            read_only: false,
         }
     }
 
@@ -446,6 +461,7 @@ mod tests {
         ConnectionConfig {
             ssl_mode: mode,
             ssl_root_cert: ca.map(str::to_string),
+            read_only: false,
             ..config(host, "postgres", None, "postgres")
         }
     }
@@ -506,6 +522,33 @@ mod tests {
         }
         let options = parse(&with_tls("db.example.com", SslMode::VerifyCa, Some("  ")));
         assert_eq!(parsed_ca(&options), None);
+    }
+
+    #[test]
+    fn read_only_starts_sessions_read_only() {
+        let config = ConnectionConfig {
+            read_only: true,
+            ..config("db.example.com", "postgres", None, "postgres")
+        };
+        assert_eq!(
+            parse(&config).get_options(),
+            Some("-c default_transaction_read_only=on")
+        );
+        let config = ConnectionConfig {
+            read_only: false,
+            ..config
+        };
+        assert_eq!(parse(&config).get_options(), None);
+    }
+
+    #[test]
+    fn a_config_without_read_only_allows_writes() {
+        let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "name": "old", "host": "db", "port": "5432", "user": "u",
+            "database": "d", "driver": "postgres",
+        }))
+        .unwrap();
+        assert!(!config.read_only);
     }
 
     #[test]

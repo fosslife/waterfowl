@@ -3,8 +3,9 @@
 A fast, native desktop client for PostgreSQL — browse your schema, run queries,
 edit data, and export results, without a browser tab in sight.
 
-> **Work in progress.** Waterfowl is usable but still early. Don't point it at a
-> production database you care about yet.
+> **Work in progress.** Waterfowl is usable but still early. For a database you
+> care about, turn on **Read-only** in the connection's settings, or connect as a
+> user without write privileges.
 
 ![Waterfowl](/dev/1.png)
 ![Waterfowl](/dev/2.png)
@@ -13,6 +14,7 @@ edit data, and export results, without a browser tab in sight.
 ## Features
 
 - **Connections** — save and manage multiple PostgreSQL connections, test them before connecting.
+- **Read-only mode** — per connection: the server refuses writes from the grid and the query editor, so a stray `UPDATE` can't land.
 - **Schema browser** — tables, views, functions, sequences and enums for every schema in the database.
 - **Data grid** — page through table and view data, filter by column, hide columns you don't need, and edit cells in place.
 - **Query editor** — run single queries or whole scripts, with per-statement results.

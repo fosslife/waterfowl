@@ -35,6 +35,11 @@ export interface StoredConnection {
   ssl_mode: SslMode;
   /** CA certificate file to trust; only used by the verifying modes. */
   ssl_root_cert: string | null;
+  /**
+   * Sessions start read-only, so the server refuses writes (see `read_only`
+   * in `src-tauri/src/types.rs` for what that does and doesn't stop).
+   */
+  read_only: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -55,6 +60,18 @@ export interface ConnectionInput {
   default_schema: string;
   ssl_mode: SslMode;
   ssl_root_cert: string | null;
+  read_only: boolean;
+}
+
+/**
+ * A row as SQLite returns it: `read_only` is the integer 0 or 1.
+ */
+type ConnectionRow = Omit<StoredConnection, "read_only"> & {
+  read_only: number;
+};
+
+function fromRow(row: ConnectionRow): StoredConnection {
+  return { ...row, read_only: row.read_only === 1 };
 }
 
 /**
@@ -91,7 +108,7 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
       `UPDATE connections SET
         name = ?, host = ?, port = ?, username = ?, password = ?,
         database_name = ?, driver = ?, default_schema = ?, ssl_mode = ?,
-        ssl_root_cert = ?, updated_at = ?
+        ssl_root_cert = ?, read_only = ?, updated_at = ?
       WHERE id = ?`,
       [
         input.name,
@@ -104,6 +121,7 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
         input.default_schema,
         input.ssl_mode,
         input.ssl_root_cert,
+        input.read_only ? 1 : 0,
         now,
         id,
       ],
@@ -113,8 +131,9 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
     await db.execute(
       `INSERT INTO connections 
         (id, name, host, port, username, password, database_name, driver,
-         default_schema, ssl_mode, ssl_root_cert, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         default_schema, ssl_mode, ssl_root_cert, read_only, created_at,
+         updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.name,
@@ -127,6 +146,7 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
         input.default_schema,
         input.ssl_mode,
         input.ssl_root_cert,
+        input.read_only ? 1 : 0,
         now,
         now,
       ],
@@ -141,10 +161,10 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
  */
 export async function getConnections(): Promise<StoredConnection[]> {
   const db = await getDatabase();
-  const rows = await db.select<StoredConnection[]>(
+  const rows = await db.select<ConnectionRow[]>(
     "SELECT * FROM connections ORDER BY name",
   );
-  return rows;
+  return rows.map(fromRow);
 }
 
 /**
@@ -154,11 +174,11 @@ export async function getConnection(
   id: string,
 ): Promise<StoredConnection | null> {
   const db = await getDatabase();
-  const rows = await db.select<StoredConnection[]>(
+  const rows = await db.select<ConnectionRow[]>(
     "SELECT * FROM connections WHERE id = ?",
     [id],
   );
-  return rows[0] ?? null;
+  return rows[0] ? fromRow(rows[0]) : null;
 }
 
 /**

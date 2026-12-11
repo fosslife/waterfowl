@@ -105,4 +105,11 @@ const MIGRATIONS = [
       ALTER TABLE connections ADD COLUMN ssl_root_cert TEXT;
     `,
   },
+  {
+    // 0 or 1. Every connection could write before this existed.
+    name: "003_connection_read_only",
+    sql: `
+      ALTER TABLE connections ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];

@@ -2,6 +2,10 @@
 
 Roughly in the order worth picking up.
 
+## Needs the maintainer
+
+These need accounts, machines or decisions only the maintainer has.
+
 1. **Test saved passwords on Linux and Windows.** Only macOS has been tried
    in the app. `secrets.rs` uses the Secret Service on Linux (falling back to
    `passwords.json`, mode `0600`, beside `waterfowl.db`, when there is none)
@@ -20,25 +24,27 @@ Roughly in the order worth picking up.
    - A Secret Service that's locked, or where access is denied: saving
      fails with an error, and nothing is written to the file.
 
-2. **Release readiness.** Remaining before a 1.0:
-   - **Code signing** (needs the user's accounts): Apple Developer ID and
-     notarization for macOS, a certificate for Windows. Unsigned builds warn
-     on install, and on macOS each update re-asks for keychain access.
-   - **LICENSE file** (the user picks the license). There is none, so nobody
-     may legally use or contribute the code.
-   - **SSH tunnel** option for connections; many databases are only
-     reachable that way.
-   - **Read-only / safe mode** per connection, so the README's "don't point
-     it at production" warning can go.
+2. **LICENSE file.** Pick a license. Without one, nobody may legally use or
+   contribute the code.
 
-3. **Browser test for `DataTable`'s row bound.** Mount it with 10k rows at
+3. **Code signing**: Apple Developer ID and notarization for macOS, a
+   certificate for Windows. Unsigned builds warn on install, and on macOS
+   each update re-asks for keychain access.
+
+## Ready to pick up
+
+4. **SSH tunnel** option for connections; many databases are only reachable
+   that way. Needs an SSH client in the backend, key and passphrase handling
+   (saved through `secrets.rs`, like passwords) and host key checking.
+
+5. **Browser test for `DataTable`'s row bound.** Mount it with 10k rows at
    each mount point (`TablePanel`, `ViewPanel`, `SqlEditorTab`) and assert a
    bounded number of `<tr>`. Whether rows are bounded depends on CSS layout
    (the parent must be a flex column), which jsdom doesn't compute, so this
    needs Vitest browser mode (`@vitest/browser` + Playwright Chromium, also
    in CI).
 
-4. **Nice to have:**
+6. **Nice to have:**
    - Footer aggregates (SUM/AVG/COUNT for numeric columns).
    - Locale-aware date formatting.
    - Marker for empty / whitespace-only strings (NULL already shows as "NULL").
@@ -49,10 +55,14 @@ Roughly in the order worth picking up.
      search, cell navigation and editing, SQL editor).
    - TLS client certificates (`sslcert` / `sslkey`) per connection, beside
      the TLS mode and CA file. sqlx already takes both in the URL.
+   - Show which saved connections are read-only in the connection lists
+     (today only the open workspace's header shows it).
 
-5. **Paging SQL editor results past the row cap.** Large. `exec.rs` stops at
+7. **Paging SQL editor results past the row cap.** Large. `exec.rs` stops at
    `MAX_QUERY_ROWS` (10k) and sets `truncated`; real paging needs a
    server-side cursor held on the editor session.
 
-6. **"Apply migration through rust"** — unclear what this means; ask before
+8. **"Apply migration through rust"**: probably moving the SQLite migrations
+   (`MIGRATIONS` in `src/services/database.ts`) to tauri-plugin-sql's Rust
+   `Migration` list, so they run before the window loads. Confirm before
    starting.

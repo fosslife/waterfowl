@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   deleteConnection,
+  getConnection,
+  getConnections,
   saveConnection,
   type ConnectionInput,
 } from "./connections";
@@ -29,6 +31,7 @@ const INPUT = {
   default_schema: "public",
   ssl_mode: "prefer",
   ssl_root_cert: null,
+  read_only: false,
 } satisfies ConnectionInput;
 
 /** Every value written to the database, across all statements. */
@@ -98,6 +101,23 @@ describe("saveConnection", () => {
     }
   });
 
+  it("saves read-only as 0 or 1, inserting and updating", async () => {
+    await saveConnection({ ...INPUT, read_only: true });
+    db.select.mockResolvedValue([{ id: "c1" }]);
+    await saveConnection({ ...INPUT, id: "c1", read_only: false });
+
+    const [[insert, inserted], [update, updated]] = db.execute.mock.calls;
+    const insertColumns = insert
+      .match(/\(([^)]*)\)/)[1]
+      .split(",")
+      .map((c: string) => c.trim());
+    const updateColumns = [...update.matchAll(/(\w+) = \?/g)].map(
+      (m: RegExpMatchArray) => m[1],
+    );
+    expect(inserted[insertColumns.indexOf("read_only")]).toBe(1);
+    expect(updated[updateColumns.indexOf("read_only")]).toBe(0);
+  });
+
   it("saves nothing when the keychain refuses the password", async () => {
     vi.mocked(savePassword).mockRejectedValue("keychain locked");
 
@@ -125,5 +145,22 @@ describe("deleteConnection", () => {
       "DELETE FROM connections WHERE id = ?",
       ["c1"],
     );
+  });
+});
+
+describe("reading connections", () => {
+  it("turns SQLite's 0 and 1 into booleans", async () => {
+    db.select.mockResolvedValue([
+      { id: "a", read_only: 1 },
+      { id: "b", read_only: 0 },
+    ]);
+    const [a, b] = await getConnections();
+    expect(a.read_only).toBe(true);
+    expect(b.read_only).toBe(false);
+
+    db.select.mockResolvedValue([{ id: "a", read_only: 1 }]);
+    expect((await getConnection("a"))?.read_only).toBe(true);
+    db.select.mockResolvedValue([]);
+    expect(await getConnection("x")).toBeNull();
   });
 });

@@ -9,6 +9,7 @@ import {
   Database,
   LogOut,
   Terminal,
+  Lock,
 } from "lucide-react";
 import { TabBar } from "@components/ui/tabs/TabBar";
 import { Button } from "@components/ui/button/Button";
@@ -78,6 +79,9 @@ function ConnectionWorkspace() {
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<WorkspaceStatus["state"]>("connecting");
   const [isRetrying, setIsRetrying] = useState(false);
+  // What the live connection was opened with, which is what the server
+  // enforces. Editing the setting reconnects, so the two can't drift apart.
+  const [readOnly, setReadOnly] = useState(false);
 
   const connection = connections.find((c) => c.id === id);
   const activeTab = getActiveTab();
@@ -103,6 +107,7 @@ function ConnectionWorkspace() {
 
       await establishLive(id, connConfig);
       if (isCancelled()) return;
+      setReadOnly(connConfig.read_only);
 
       // Track this connection as recently used
       recordConnectionUsage(id).catch(console.error);
@@ -355,6 +360,15 @@ function ConnectionWorkspace() {
           <div>
             <div className={styles.connectionName}>
               {connection?.name || "Connection"}
+              {readOnly && (
+                <span
+                  className={styles.readOnlyBadge}
+                  title="The server refuses writes on this connection. Edit the connection to allow them."
+                >
+                  <Lock size={10} />
+                  Read-only
+                </span>
+              )}
             </div>
             <div className={styles.connectionHost}>{connectionHost}</div>
           </div>
@@ -471,6 +485,7 @@ function ConnectionWorkspace() {
                   key={activeTab.id}
                   connectionId={id!}
                   tab={activeTab as TableTab}
+                  readOnly={readOnly}
                 />
               </div>
             </div>

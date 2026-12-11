@@ -53,9 +53,18 @@ const DEFAULT_PAGE_SIZE = 100;
 interface TablePanelProps {
   connectionId: string;
   tab: TableTab;
+  /**
+   * The connection refuses writes, so offer no editing or deleting: the
+   * server would only reject them.
+   */
+  readOnly?: boolean;
 }
 
-export function TablePanel({ connectionId, tab }: TablePanelProps) {
+export function TablePanel({
+  connectionId,
+  tab,
+  readOnly = false,
+}: TablePanelProps) {
   const toast = useToast();
   const { openTab } = useTabs();
   const [tableData, setTableData] = useState<any[]>([]);
@@ -351,7 +360,7 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
 
   const selectionActions: SelectionActions = {
     onCopyRows: handleCopyRows,
-    onDeleteRows: handleDeleteRowsRequest,
+    onDeleteRows: readOnly ? undefined : handleDeleteRowsRequest,
   };
 
   const handleCellUpdate = useCallback(
@@ -413,7 +422,7 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
   );
 
   const cellActions: CellActions = {
-    onCellUpdate: handleCellUpdate,
+    onCellUpdate: readOnly ? undefined : handleCellUpdate,
   };
 
   return (

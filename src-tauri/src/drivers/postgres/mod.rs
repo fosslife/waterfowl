@@ -86,7 +86,10 @@ async fn probe(config: &ConnectionConfig, url: &str) -> Result<(), String> {
             let _ = conn.close().await;
             Ok(())
         }
-        Ok(Err(e)) => Err(explain_tls_error(config, e.to_string())),
+        Ok(Err(e)) => Err(explain_read_only_error(
+            config,
+            explain_tls_error(config, e.to_string()),
+        )),
         Err(_) => Err(format!(
             "Timed out after {}s connecting to {}:{}. Check the host and port, \
              and that the server is reachable from this machine.",
@@ -134,6 +137,24 @@ fn explain_tls_error(config: &ConnectionConfig, error: String) -> String {
         return error;
     };
     format!("{error}. {hint}")
+}
+
+/// Say why a read-only connection fails where a writable one wouldn't. Read-only
+/// mode is sent as the `options` startup parameter, which connection poolers
+/// such as PgBouncer refuse unless configured to ignore it ("unsupported
+/// startup parameter: options").
+fn explain_read_only_error(config: &ConnectionConfig, error: String) -> String {
+    if config.read_only && error.contains("unsupported startup parameter") {
+        format!(
+            "{error}. Read-only mode is sent as the \"options\" startup \
+             parameter, which this server or connection pooler doesn't accept. \
+             Connect to the database directly rather than through the pooler, \
+             or turn read-only off and connect as a user without write \
+             privileges."
+        )
+    } else {
+        error
+    }
 }
 
 /// Maps a Postgres `udt_name` (uppercased) to the SQL type name suitable for
@@ -757,6 +778,7 @@ mod tests {
             default_schema: "public".to_string(),
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
+            read_only: false,
         }
     }
 
@@ -832,6 +854,7 @@ mod dev_database_tests {
             default_schema: "public".to_string(),
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
+            read_only: false,
         };
         // The pool connects lazily, so query through it before dropping the
         // role: that proves the pool's own logins work, not just the probe.
@@ -866,6 +889,7 @@ mod dev_database_tests {
             default_schema: "public".to_string(),
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
+            read_only: false,
         }
     }
 
@@ -936,6 +960,50 @@ mod dev_database_tests {
         );
     }
 
+    /// A read-only connection's pool and editor sessions both refuse writes,
+    /// and a session keeps refusing after `RESET ALL` or `DISCARD ALL`.
+    #[tokio::test]
+    async fn read_only_connection_refuses_writes() {
+        let config = ConnectionConfig {
+            read_only: true,
+            ..dev_config()
+        };
+        let driver = match PostgresDriver::connect(&config).await {
+            Ok(driver) => driver,
+            Err(e) => {
+                crate::test_support::dev_database_unreachable(e);
+                return;
+            }
+        };
+        let table = "waterfowl_read_only_probe";
+        let create = format!("CREATE TABLE {table} (id int)");
+        let session = driver.open_session();
+
+        let pooled = driver.execute_query(&create).await;
+        let read = driver.execute_query("SELECT 1").await;
+        let mut in_session = vec![session.execute_query(&create).await.map(|(r, _)| r)];
+        for reset in ["RESET ALL", "DISCARD ALL"] {
+            session.execute_query(reset).await.expect(reset);
+            in_session.push(session.execute_query(&create).await.map(|(r, _)| r));
+        }
+        session.close().await;
+        driver.pool.close().await;
+
+        // Should any of them have got through, don't leave the table behind.
+        if let Ok(writer) = PostgresDriver::connect(&dev_config()).await {
+            let _ = writer
+                .execute_query(&format!("DROP TABLE IF EXISTS {table}"))
+                .await;
+            writer.pool.close().await;
+        }
+
+        read.expect("reads still work");
+        for outcome in std::iter::once(pooled).chain(in_session) {
+            let err = outcome.err().expect("write should be refused");
+            assert!(err.contains("read-only transaction"), "got: {err}");
+        }
+    }
+
     /// The pooled path: a truncated result's connection must not go back to
     /// the pool, where the next query would wait for it to drain.
     #[tokio::test]
@@ -986,7 +1054,24 @@ mod tls_tests {
             default_schema: "public".into(),
             ssl_mode: mode,
             ssl_root_cert: ca.map(str::to_string),
+            read_only: false,
         }
+    }
+
+    #[test]
+    fn a_pooler_refusing_read_only_says_so() {
+        let error = "error returned from database: unsupported startup parameter: options";
+        let read_only = ConnectionConfig {
+            read_only: true,
+            ..config(SslMode::Prefer, None)
+        };
+        let explained = explain_read_only_error(&read_only, error.to_string());
+        assert!(explained.starts_with(error), "{explained}");
+        assert!(explained.contains("turn read-only off"), "{explained}");
+        assert_eq!(
+            explain_read_only_error(&config(SslMode::Prefer, None), error.to_string()),
+            error
+        );
     }
 
     #[test]

@@ -499,6 +499,7 @@ mod dev_database_tests {
             default_schema: "public".to_string(),
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
+            read_only: false,
         };
         match PostgresDriver::connect(&config).await {
             Ok(driver) => Some(driver),
@@ -620,6 +621,7 @@ mod foreign_key_tests {
             default_schema: "public".to_string(),
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
+            read_only: false,
         };
         match PostgresDriver::connect(&config).await {
             Ok(driver) => Some(driver),

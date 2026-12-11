@@ -50,6 +50,7 @@ interface FormData {
   default_schema: string;
   ssl_mode: SslMode;
   ssl_root_cert: string;
+  read_only: boolean;
 }
 
 const SSL_MODES: { value: SslMode; label: string; hint: string }[] = [
@@ -97,6 +98,7 @@ const INITIAL_FORM_DATA: FormData = {
   default_schema: "public",
   ssl_mode: "prefer",
   ssl_root_cert: "",
+  read_only: false,
 };
 
 function fromStored(conn: StoredConnection, password: string | null): FormData {
@@ -111,12 +113,14 @@ function fromStored(conn: StoredConnection, password: string | null): FormData {
     default_schema: conn.default_schema || "public",
     ssl_mode: conn.ssl_mode || "prefer",
     ssl_root_cert: conn.ssl_root_cert ?? "",
+    read_only: conn.read_only,
   };
 }
 
 /**
- * Whether two configurations reach the server differently. The name and the
- * default schema don't count: neither affects an established connection.
+ * Whether two configurations reach the server differently, or start their
+ * sessions differently. The name and the default schema don't count: neither
+ * affects an established connection.
  */
 function endpointChanged(a: FormData, b: FormData): boolean {
   return (
@@ -127,7 +131,8 @@ function endpointChanged(a: FormData, b: FormData): boolean {
     a.database !== b.database ||
     a.driver !== b.driver ||
     a.ssl_mode !== b.ssl_mode ||
-    a.ssl_root_cert !== b.ssl_root_cert
+    a.ssl_root_cert !== b.ssl_root_cert ||
+    a.read_only !== b.read_only
   );
 }
 
@@ -348,6 +353,9 @@ export function ConnectionModal({
           driver: formData.driver,
           default_schema: formData.default_schema,
           ...tls,
+          // Starting read-only is a startup option some poolers refuse, so
+          // test it too.
+          read_only: formData.read_only,
         },
       });
       toast.success(
@@ -387,6 +395,7 @@ export function ConnectionModal({
         driver: formData.driver,
         default_schema: formData.default_schema,
         ...tls,
+        read_only: formData.read_only,
       });
       await refreshConnections();
       toast.success(copy.saved);
@@ -457,9 +466,9 @@ export function ConnectionModal({
                     <Info size={14} className={styles.noticeIcon} />
                     <span>
                       This connection is open. Changing the host, port,
-                      database, credentials or TLS settings reconnects it when
-                      you save: open tabs close and any uncommitted transaction
-                      is rolled back.
+                      database, credentials, TLS settings or read-only mode
+                      reconnects it when you save: open tabs close and any
+                      uncommitted transaction is rolled back.
                     </span>
                   </div>
                 )
@@ -633,6 +642,32 @@ export function ConnectionModal({
                     )}
                   </>
                 )}
+                <div className={styles.field}>
+                  <label className={styles.checkboxField}>
+                    <input
+                      id="read_only"
+                      type="checkbox"
+                      checked={formData.read_only}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setFormData((prev) => ({
+                          ...prev,
+                          read_only: checked,
+                        }));
+                        setReconnectWarning(null);
+                      }}
+                      aria-describedby="read_only_hint"
+                    />
+                    Read-only
+                  </label>
+                  <p id="read_only_hint" className={styles.hint}>
+                    The server refuses changes from the grid and the SQL editor.
+                    It guards against mistakes: a statement such as{" "}
+                    <code>SET default_transaction_read_only = off</code> can
+                    still turn it off for one editor tab. To make sure nothing
+                    is changed, connect as a user without write privileges.
+                  </p>
+                </div>
               </div>
             </form>
           )}

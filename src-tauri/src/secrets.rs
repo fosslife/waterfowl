@@ -411,6 +411,7 @@ mod tests {
             default_schema: "public".to_string(),
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
+            read_only: false,
         }
     }
 

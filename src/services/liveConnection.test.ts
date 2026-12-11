@@ -153,3 +153,19 @@ describe("sessionsWithOpenWork", () => {
     await expect(result).resolves.toEqual([]);
   });
 });
+
+describe("establishLive", () => {
+  // The backend defaults a missing field to writable, so dropping it here
+  // would quietly turn read-only mode off.
+  it("sends the read-only setting to the backend", async () => {
+    mockInvoke.mockResolvedValue(undefined);
+    const id = freshId();
+
+    await establishLive(id, { ...config, read_only: true });
+
+    expect(mockInvoke).toHaveBeenCalledWith("establish_connection", {
+      id,
+      connection: expect.objectContaining({ read_only: true }),
+    });
+  });
+});

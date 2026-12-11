@@ -39,6 +39,7 @@ const SAVED: StoredConnection = {
   default_schema: "public",
   ssl_mode: "prefer",
   ssl_root_cert: null,
+  read_only: false,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 };
@@ -312,5 +313,37 @@ describe("ConnectionModal TLS settings", () => {
     await retype("Host", "/var/run/postgresql");
     expect(screen.queryByLabelText("TLS Mode")).toBeNull();
     expect(screen.getByText(/don't use TLS/)).toBeTruthy();
+  });
+});
+
+describe("ConnectionModal and read-only mode", () => {
+  const checkbox = () =>
+    screen.getByRole("checkbox", { name: "Read-only" }) as HTMLInputElement;
+
+  it("shows the saved setting", async () => {
+    vi.mocked(getConnection).mockResolvedValue({ ...SAVED, read_only: true });
+    await renderEdit();
+    expect(checkbox().checked).toBe(true);
+  });
+
+  it("saves it and reconnects, since the server enforces it per session", async () => {
+    const { onSaved } = await renderEdit({ open: false });
+    await userEvent.click(checkbox());
+    await save("Save Changes");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", true));
+    expect(saveConnection).toHaveBeenCalledWith(
+      expect.objectContaining({ read_only: true }),
+    );
+  });
+
+  it("warns before turning it on rolls back open work", async () => {
+    const { findOpenWork } = await renderEdit();
+    await userEvent.click(checkbox());
+    await save("Save Changes");
+
+    expect(findOpenWork).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(new RegExp(OPEN_WORK))).toBeTruthy();
+    expect(saveConnection).not.toHaveBeenCalled();
   });
 });

@@ -164,6 +164,22 @@
   color: var(--color-text-primary);
 }
 
+.readOnlyBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: var(--space-2);
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 0.6rem;
+  font-weight: var(--weight-medium);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  vertical-align: middle;
+  color: var(--color-accent-tertiary);
+  background: color-mix(in srgb, var(--color-accent-tertiary) 12%, transparent);
+}
+
 .connectionHost {
   font-size: 0.65rem;
   color: var(--color-text-tertiary);
