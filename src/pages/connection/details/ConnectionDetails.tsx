@@ -1,5 +1,5 @@
-import { useParams, useNavigate } from "react-router-dom";
-import { useEffect, useState } from "react";
+import { useParams } from "react-router-dom";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Trash2,
@@ -9,6 +9,8 @@ import {
   Database,
   LogOut,
   Terminal,
+  Lock,
+  Fingerprint,
 } from "lucide-react";
 import { TabBar } from "@components/ui/tabs/TabBar";
 import { Button } from "@components/ui/button/Button";
@@ -16,12 +18,25 @@ import { SchemaSidebar, SchemaObjects } from "@components/SchemaSidebar";
 import { DatabaseDashboard, DatabaseInfo } from "@components/DatabaseDashboard";
 import { SqlEditorTab } from "@components/SqlEditorTab";
 import { useConnections } from "@context/ConnectionsContext";
+import { useConnectionActions } from "@context/ConnectionActionsContext";
 import { useToast } from "@context/ToastContext";
+import { useWorkspaceLeave } from "@context/WorkspaceLeaveContext";
 import {
-  recordConnectionUsage,
-  deleteConnection,
-  getConnection,
-} from "@services/connections";
+  useReportWorkspace,
+  WorkspaceStatus,
+} from "../../../layouts/AppLayout";
+import { recordConnectionUsage, getConnection } from "@services/connections";
+import {
+  closeLive,
+  establishLive,
+  sessionsWithOpenWork,
+} from "@services/liveConnection";
+import {
+  connectErrorMessage,
+  trustHostKey,
+  unknownHostKey,
+  type UnknownHostKey,
+} from "@services/ssh";
 import {
   TabProvider,
   useTabs,
@@ -42,8 +57,10 @@ import { SequencePanel } from "./SequencePanel";
 // Inner component that uses tab context
 function ConnectionWorkspace() {
   const { id } = useParams();
-  const navigate = useNavigate();
-  const { connections, refreshConnections } = useConnections();
+  const { connections } = useConnections();
+  const { leaveTo, registerOpenWorkCheck } = useWorkspaceLeave();
+  const { openEditConnection, requestDeleteConnection } =
+    useConnectionActions();
   const toast = useToast();
   const {
     tabs,
@@ -67,45 +84,47 @@ function ConnectionWorkspace() {
 
   // UI state
   const [error, setError] = useState<string | null>(null);
-  const [isDeleting, setIsDeleting] = useState(false);
+  const [status, setStatus] = useState<WorkspaceStatus["state"]>("connecting");
   const [isRetrying, setIsRetrying] = useState(false);
+  // What the live connection was opened with, which is what the server
+  // enforces. Editing the setting reconnects, so the two can't drift apart.
+  const [readOnly, setReadOnly] = useState(false);
+  // Set when connecting failed because the SSH server's host key isn't
+  // trusted yet.
+  const [hostKey, setHostKey] = useState<UnknownHostKey | null>(null);
 
   const connection = connections.find((c) => c.id === id);
   const activeTab = getActiveTab();
 
-  const initConnection = async () => {
+  /**
+   * `isCancelled` turns true once this workspace has let go of the
+   * connection; a run that outlived it must not write its results (or the
+   * error from finding the connection closed) over the current one's.
+   */
+  const initConnection = async (isCancelled: () => boolean = () => false) => {
     if (!id) return;
     setIsSchemaLoading(true);
     setIsDbInfoLoading(true);
     setError(null);
+    setHostKey(null);
+    setStatus("connecting");
 
     try {
-      // Fetch full connection config from SQLite (includes password)
+      // The saved settings; the backend looks up the saved password itself.
       const connConfig = await getConnection(id);
       if (!connConfig) {
         throw new Error("Connection not found");
       }
 
-      // Convert to Rust-expected format and establish connection
-      await invoke("establish_connection", {
-        id,
-        connection: {
-          id: connConfig.id,
-          name: connConfig.name,
-          host: connConfig.host,
-          port: connConfig.port,
-          user: connConfig.username,
-          password: connConfig.password,
-          database: connConfig.database_name,
-          driver: connConfig.driver,
-          default_schema: connConfig.default_schema,
-        },
-      });
+      await establishLive(id, connConfig);
+      if (isCancelled()) return;
+      setReadOnly(connConfig.read_only);
 
       // Track this connection as recently used
       recordConnectionUsage(id).catch(console.error);
 
       const schemasData = await invoke<string[]>("get_schemas", { id });
+      if (isCancelled()) return;
       setSchemas(schemasData);
 
       const initialSchema = connConfig.default_schema || "public";
@@ -121,13 +140,19 @@ function ConnectionWorkspace() {
         }),
         invoke<DatabaseInfo>("get_database_info", { id, schema: validSchema }),
       ]);
+      if (isCancelled()) return;
 
       setSchemaObjects(schemaData);
       setDbInfo(dbInfoData);
+      setStatus("connected");
     } catch (e: any) {
+      if (isCancelled()) return;
       console.error(e);
-      setError(e.toString());
+      setHostKey(unknownHostKey(e));
+      setError(connectErrorMessage(e));
+      setStatus("failed");
     } finally {
+      if (isCancelled()) return;
       setIsSchemaLoading(false);
       setIsDbInfoLoading(false);
       setIsRetrying(false);
@@ -177,9 +202,45 @@ function ConnectionWorkspace() {
     }
   };
 
+  // The workspace owns the live connection: it connects on mount and closes
+  // on unmount, so switching to another connection (or home) never leaves
+  // the previous pool open. Its SQL tabs' sessions close with it.
   useEffect(() => {
-    initConnection();
+    if (!id) return;
+    let cancelled = false;
+    initConnection(() => cancelled);
+    return () => {
+      cancelled = true;
+      closeLive(id);
+    };
   }, [id]);
+
+  // The sidebar collapses for a connected workspace and opens back up for a
+  // failed one, and its status dot follows.
+  const reportWorkspace = useReportWorkspace();
+  useEffect(() => {
+    if (id) reportWorkspace({ connectionId: id, state: status });
+  }, [id, status, reportWorkspace]);
+  useEffect(() => () => reportWorkspace(null), [reportWorkspace]);
+
+  // Closing rolls back open transactions, so tell the sidebar and the Close
+  // button what leaving would cost, by tab title.
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  useEffect(() => {
+    if (!id) return;
+    return registerOpenWorkCheck(async () => {
+      const work = await sessionsWithOpenWork(id);
+      return work.map(({ session_id, activity }) => {
+        const title =
+          tabsRef.current.find((t) => t.id === session_id)?.title ??
+          "A SQL tab";
+        return activity === "running"
+          ? `"${title}" is still running a statement.`
+          : `"${title}" has an open transaction.`;
+      });
+    });
+  }, [id, registerOpenWorkCheck]);
 
   const handleSelectItem = (type: string, name: string) => {
     if (type === "tables") {
@@ -221,37 +282,26 @@ function ConnectionWorkspace() {
     });
   };
 
-  const handleCloseConnection = async () => {
-    try {
-      await invoke("close_connection", { id });
-      navigate("/");
-    } catch (e: any) {
-      console.error(e);
-      navigate("/");
-    }
-  };
+  // Unmounting the workspace is what closes the connection.
+  const handleCloseConnection = () => leaveTo("/");
 
-  const handleDelete = async () => {
-    if (!confirm("Are you sure you want to delete this connection?")) return;
-    setIsDeleting(true);
-    try {
-      // Close the active connection first
-      await invoke("close_connection", { id });
-      // Delete from SQLite storage
-      await deleteConnection(id!);
-      await refreshConnections();
-      toast.success("Connection deleted");
-      navigate("/");
-    } catch (e: any) {
-      console.error(e);
-      toast.error(`Failed to delete connection: ${e}`);
-      setIsDeleting(false);
-    }
-  };
+  const handleEdit = () => openEditConnection(id!);
+  const handleDelete = () => requestDeleteConnection(id!);
 
   const handleRetry = () => {
     setIsRetrying(true);
     initConnection();
+  };
+
+  const handleTrustAndConnect = async () => {
+    if (!hostKey) return;
+    try {
+      await trustHostKey(hostKey);
+    } catch (e) {
+      toast.error(`Couldn't trust the host key: ${e}`);
+      return;
+    }
+    handleRetry();
   };
 
   if (error) {
@@ -270,20 +320,43 @@ function ConnectionWorkspace() {
             </div>
           </div>
           <div className={styles.errorMessage}>
-            <p className={styles.errorText}>{error}</p>
+            {hostKey ? (
+              <p className={styles.errorText}>
+                Waterfowl hasn't connected to the SSH server {hostKey.host}:
+                {hostKey.port} before. Its host key fingerprint is{" "}
+                <code className={styles.fingerprint}>
+                  {hostKey.fingerprint}
+                </code>
+                . Trust it only if it matches the one the server's administrator
+                gives you, or that <code>ssh-keygen -lf</code> shows for the
+                server's host key file.
+              </p>
+            ) : (
+              <p className={styles.errorText}>{error}</p>
+            )}
           </div>
           <div className={styles.errorActions}>
-            <Button
-              variant="secondary"
-              onClick={handleRetry}
-              isLoading={isRetrying}
-              className={styles.errorActionBtn}
-            >
-              <RefreshCw size={14} /> Retry
-            </Button>
+            {hostKey ? (
+              <Button
+                onClick={handleTrustAndConnect}
+                isLoading={isRetrying}
+                className={styles.errorActionBtn}
+              >
+                <Fingerprint size={14} /> Trust and connect
+              </Button>
+            ) : (
+              <Button
+                variant="secondary"
+                onClick={handleRetry}
+                isLoading={isRetrying}
+                className={styles.errorActionBtn}
+              >
+                <RefreshCw size={14} /> Retry
+              </Button>
+            )}
             <Button
               variant="ghost"
-              onClick={() => navigate(`/connection/edit/${id}`)}
+              onClick={handleEdit}
               className={styles.errorActionBtn}
             >
               <Edit size={14} /> Edit
@@ -291,7 +364,7 @@ function ConnectionWorkspace() {
             <Button
               variant="danger"
               onClick={handleDelete}
-              disabled={isDeleting}
+              title="Delete Connection"
             >
               <Trash2 size={14} />
             </Button>
@@ -333,6 +406,15 @@ function ConnectionWorkspace() {
           <div>
             <div className={styles.connectionName}>
               {connection?.name || "Connection"}
+              {readOnly && (
+                <span
+                  className={styles.readOnlyBadge}
+                  title="The server refuses writes on this connection. Edit the connection to allow them."
+                >
+                  <Lock size={10} />
+                  Read-only
+                </span>
+              )}
             </div>
             <div className={styles.connectionHost}>{connectionHost}</div>
           </div>
@@ -371,7 +453,7 @@ function ConnectionWorkspace() {
             Close
           </button>
           <button
-            onClick={() => navigate(`/connection/edit/${id}`)}
+            onClick={handleEdit}
             title="Edit Connection"
             className={styles.actionBtn}
           >
@@ -379,7 +461,6 @@ function ConnectionWorkspace() {
           </button>
           <button
             onClick={handleDelete}
-            disabled={isDeleting}
             title="Delete Connection"
             className={styles.actionBtn}
           >
@@ -443,7 +524,15 @@ function ConnectionWorkspace() {
           {activeTab?.type === "table" && (
             <div className={styles.tableView}>
               <div className={styles.tableContent}>
-                <TablePanel connectionId={id!} tab={activeTab as TableTab} />
+                {/* Keyed per tab so each keeps its own filters and page;
+                    without it a second tab on the same table (or any other
+                    table) inherited the previous tab's state. */}
+                <TablePanel
+                  key={activeTab.id}
+                  connectionId={id!}
+                  tab={activeTab as TableTab}
+                  readOnly={readOnly}
+                />
               </div>
             </div>
           )}
@@ -452,7 +541,11 @@ function ConnectionWorkspace() {
           {activeTab?.type === "view" && (
             <div className={styles.tableView}>
               <div className={styles.tableContent}>
-                <ViewPanel connectionId={id!} tab={activeTab as ViewTab} />
+                <ViewPanel
+                  key={activeTab.id}
+                  connectionId={id!}
+                  tab={activeTab as ViewTab}
+                />
               </div>
             </div>
           )}

@@ -12,13 +12,14 @@ pub mod postgres;
 pub use postgres::StreamProgress;
 
 use crate::types::{
-    ColumnFilter, ColumnInfo, ConnectionConfig, DatabaseInfo, EnumValues, FunctionInfo,
-    PaginatedTableData, QueryResult, SchemaObjects, SequenceInfo, TableStructure,
+    ColumnFilter, ColumnInfo, ConnectError, ConnectionConfig, DatabaseInfo, EnumValues,
+    FunctionInfo, PaginatedTableData, QueryResult, SchemaObjects, ScriptResult, SequenceInfo,
+    SessionActivity, TableStructure,
 };
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Trait that all database drivers must implement.
 ///
@@ -26,11 +27,6 @@ use std::sync::Arc;
 /// through a unified interface.
 #[async_trait]
 pub trait DatabaseDriver: Send + Sync {
-    /// Test if a connection can be established with the given config.
-    async fn test_connection(config: &ConnectionConfig) -> Result<String, String>
-    where
-        Self: Sized;
-
     /// Get list of schemas in the database.
     async fn get_schemas(&self) -> Result<Vec<String>, String>;
 
@@ -138,10 +134,24 @@ impl DriverSession {
         }
     }
 
+    /// Run statements in order, stopping at the first error or session reset.
+    pub async fn run_script(&self, statements: Vec<String>) -> ScriptResult {
+        match self {
+            DriverSession::Postgres(session) => session.run_script(statements).await,
+        }
+    }
+
     /// Close the session, rolling back any transaction left open on it.
     pub async fn close(&self) {
         match self {
             DriverSession::Postgres(session) => session.close().await,
+        }
+    }
+
+    /// Whether closing the session now would lose anything.
+    pub async fn activity(&self) -> SessionActivity {
+        match self {
+            DriverSession::Postgres(session) => session.activity().await,
         }
     }
 }
@@ -155,7 +165,7 @@ impl DriverConnection {
     }
 
     /// Create a new driver connection based on the config's driver type.
-    pub async fn connect(config: &ConnectionConfig) -> Result<Self, String> {
+    pub async fn connect(config: &ConnectionConfig) -> Result<Self, ConnectError> {
         match config.driver.to_lowercase().as_str() {
             "postgres" | "postgresql" => {
                 let driver = postgres::PostgresDriver::connect(config).await?;
@@ -163,15 +173,15 @@ impl DriverConnection {
             }
             // Future: "mysql" => { ... }
             // Future: "sqlite" => { ... }
-            other => Err(format!("Unsupported database driver: {}", other)),
+            other => Err(format!("Unsupported database driver: {}", other).into()),
         }
     }
 
     /// Test connection without establishing a persistent connection.
-    pub async fn test(config: &ConnectionConfig) -> Result<String, String> {
+    pub async fn test(config: &ConnectionConfig) -> Result<String, ConnectError> {
         match config.driver.to_lowercase().as_str() {
             "postgres" | "postgresql" => postgres::PostgresDriver::test_connection(config).await,
-            other => Err(format!("Unsupported database driver: {}", other)),
+            other => Err(format!("Unsupported database driver: {}", other).into()),
         }
     }
 
@@ -180,6 +190,7 @@ impl DriverConnection {
     /// See `PostgresDriver::stream_table_data` for callback semantics.
     /// Kept off the `DatabaseDriver` trait because the generic callback
     /// parameter makes the trait non-object-safe.
+    #[allow(clippy::too_many_arguments)] // Mirrors `PostgresDriver::stream_table_data`.
     pub async fn stream_table_data<F>(
         &self,
         table: &str,
@@ -213,11 +224,6 @@ impl DriverConnection {
 // Implement DatabaseDriver for DriverConnection by delegating to the inner driver
 #[async_trait]
 impl DatabaseDriver for DriverConnection {
-    async fn test_connection(_config: &ConnectionConfig) -> Result<String, String> {
-        // Use DriverConnection::test() instead
-        Err("Use DriverConnection::test() for testing connections".to_string())
-    }
-
     async fn get_schemas(&self) -> Result<Vec<String>, String> {
         match self {
             DriverConnection::Postgres(driver) => driver.get_schemas().await,

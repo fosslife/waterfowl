@@ -3,9 +3,12 @@ import {
   useContext,
   useState,
   useCallback,
+  useEffect,
+  useRef,
   ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import type { ColumnFilter } from "@components/ui/data-table/ColumnFilter/types";
 
 // Tab types
 export type TabType =
@@ -31,6 +34,24 @@ export interface TableTab extends BaseTab {
   type: "table";
   schema: string;
   tableName: string;
+  /**
+   * Filters the tab opens with, e.g. `id = 42` when it was opened by
+   * following a foreign key. The user can change or clear them like any
+   * other filter.
+   */
+  initialFilters?: ColumnFilter[];
+}
+
+function sameFilters(a: ColumnFilter[] = [], b: ColumnFilter[] = []) {
+  return (
+    a.length === b.length &&
+    a.every(
+      (f, i) =>
+        f.column === b[i].column &&
+        f.operator === b[i].operator &&
+        f.value === b[i].value,
+    )
+  );
 }
 
 export interface ViewTab extends BaseTab {
@@ -118,18 +139,45 @@ export function TabProvider({ children }: TabProviderProps) {
   ]);
   const [activeTabId, setActiveTabId] = useState<string | null>("dashboard");
 
+  // The provider lives as long as one connection's workspace. When it goes —
+  // switching to another connection, closing, or reconnecting after the
+  // settings changed — its tabs go with it and nothing will ever reattach to
+  // their sessions, so release them rather than leave them pinning server
+  // connections (and possibly open transactions).
+  const tabsRef = useRef(tabs);
+  useEffect(() => {
+    tabsRef.current = tabs;
+  }, [tabs]);
+  useEffect(
+    () => () => {
+      for (const tab of tabsRef.current) {
+        if (tab.type !== "sql") continue;
+        invoke("close_session", { sessionId: tab.id }).catch((e) =>
+          console.error("Failed to close SQL session:", e),
+        );
+      }
+    },
+    [],
+  );
+
   const generateId = () => crypto.randomUUID();
 
   const openTab = useCallback(
     (tabData: NewTab): string => {
-      // For table tabs, check if already open
+      // For table tabs, check if already open. A tab opened with filters
+      // (following a foreign key) only matches one opened with the same
+      // filters, so jumping to a row never just refocuses the plain table.
       if (tabData.type === "table") {
         const tableData = tabData as NewTableTab;
         const existing = tabs.find(
           (t) =>
             t.type === "table" &&
             (t as TableTab).schema === tableData.schema &&
-            (t as TableTab).tableName === tableData.tableName,
+            (t as TableTab).tableName === tableData.tableName &&
+            sameFilters(
+              (t as TableTab).initialFilters,
+              tableData.initialFilters,
+            ),
         );
         if (existing) {
           setActiveTabId(existing.id);

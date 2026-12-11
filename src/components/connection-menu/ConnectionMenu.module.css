@@ -1,0 +1,59 @@
+.menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 180px;
+  background: var(--color-base-100);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: var(--space-1) 0;
+  box-shadow: var(--shadow-lg);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  animation: menuIn 100ms ease-out;
+}
+
+@keyframes menuIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-2) var(--space-4);
+  background: none;
+  border: none;
+  color: var(--color-text-primary);
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  font-family: inherit;
+  font-size: inherit;
+  transition: background var(--transition-fast);
+}
+
+.item:hover,
+.item:focus-visible {
+  background: var(--color-base-200);
+  color: var(--color-accent-primary);
+  outline: none;
+}
+
+.item[data-variant="danger"]:hover,
+.item[data-variant="danger"]:focus-visible {
+  color: var(--color-accent-secondary);
+}
+
+.divider {
+  height: 1px;
+  background: var(--color-base-300);
+  margin: var(--space-1) 0;
+}

@@ -37,43 +37,28 @@
 .logo {
   width: 32px;
   height: 32px;
-  background: var(--color-accent-primary);
-  color: var(--color-base-0);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-weight: var(--weight-bold);
-  border-radius: var(--radius-sm);
-  font-family: var(--font-mono);
+  border-radius: 7px;
   position: relative;
-  box-shadow: var(--shadow-glow);
   flex-shrink: 0;
+  filter: drop-shadow(0 0 6px rgba(0, 243, 255, 0.22));
+  transition:
+    transform var(--transition-fast),
+    filter var(--transition-fast);
 }
 
-.logoText {
-  position: relative;
-  z-index: 1;
-  font-size: 0.75rem;
+.logo:hover {
+  transform: scale(1.04);
+  filter: drop-shadow(0 0 10px rgba(0, 243, 255, 0.38));
 }
 
-.logoPulse {
-  position: absolute;
-  inset: 0;
-  border-radius: var(--radius-sm);
-  background: var(--color-accent-primary);
-  animation: logoPulse 3s ease-in-out infinite;
-}
-
-@keyframes logoPulse {
-  0%,
-  100% {
-    opacity: 0;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.3;
-    transform: scale(1.15);
-  }
+.logoImg {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
 }
 
 .brandName {
@@ -205,6 +190,48 @@
   padding: var(--space-2);
 }
 
+.connectionRow {
+  position: relative;
+}
+
+.sidebar:not(.collapsed) .connectionRow .connectionItem {
+  padding-right: 32px;
+}
+
+.moreBtn {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  width: 22px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity var(--transition-fast),
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.connectionRow:hover .moreBtn,
+.moreBtn:focus-visible,
+.moreBtn[data-open] {
+  opacity: 1;
+}
+
+.moreBtn:hover,
+.moreBtn[data-open] {
+  background: var(--color-base-300);
+  color: var(--color-text-primary);
+}
+
 .sidebar:not(.collapsed) .connectionItem {
   padding: var(--space-2) var(--space-3);
 }
@@ -230,6 +257,10 @@
   fill: var(--color-success);
   filter: drop-shadow(0 0 3px var(--color-success));
   animation: statusPulse 2s ease-in-out infinite;
+}
+
+.statusFailed {
+  fill: var(--color-accent-secondary);
 }
 
 @keyframes statusPulse {

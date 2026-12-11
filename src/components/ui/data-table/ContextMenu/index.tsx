@@ -1,6 +1,13 @@
 import { memo, useRef, useEffect } from "react";
 import styles from "../DataTable.module.css";
-import { Copy, ClipboardList, Code2, Pencil, Ban } from "lucide-react";
+import {
+  Copy,
+  ClipboardList,
+  Code2,
+  Pencil,
+  Ban,
+  ArrowUpRight,
+} from "lucide-react";
 
 export const ContextMenu = memo(function ContextMenu({
   x,
@@ -10,6 +17,7 @@ export const ContextMenu = memo(function ContextMenu({
   onCopyAsInsert,
   onEdit,
   onSetNull,
+  followReference,
   onClose,
 }: {
   x: number;
@@ -19,6 +27,8 @@ export const ContextMenu = memo(function ContextMenu({
   onCopyAsInsert?: () => void;
   onEdit?: () => void;
   onSetNull?: () => void;
+  /** Present when the cell holds a foreign-key value that can be followed. */
+  followReference?: { label: string; onSelect: () => void };
   onClose: () => void;
 }) {
   const menuRef = useRef<HTMLDivElement>(null);
@@ -64,6 +74,18 @@ export const ContextMenu = memo(function ContextMenu({
           <Code2 size={14} />
           <span>Copy as INSERT</span>
         </button>
+      )}
+      {followReference && (
+        <>
+          <div className={styles.contextMenuDivider} />
+          <button
+            className={styles.contextMenuItem}
+            onClick={followReference.onSelect}
+          >
+            <ArrowUpRight size={14} />
+            <span>{followReference.label}</span>
+          </button>
+        </>
       )}
       {(onEdit || onSetNull) && <div className={styles.contextMenuDivider} />}
       {onEdit && (

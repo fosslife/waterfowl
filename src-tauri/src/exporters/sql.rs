@@ -9,7 +9,7 @@
 //! Literals are chosen from the JSON value, not the declared column type.
 //! That works because PostgreSQL casts a quoted literal to the target
 //! column's type on insert, so a `numeric` arriving as the string `"1.5"`
-//! (our decoder renders `BigDecimal` as text) still lands correctly as
+//! (our decoder renders `numeric` as text) still lands correctly as
 //! `'1.5'`. It also means the exporter doesn't need a second, parallel
 //! notion of the type system.
 //!
@@ -18,6 +18,7 @@
 //! the single quote needs doubling.
 
 use crate::exporters::Exporter;
+use crate::sql::push_ident;
 use crate::types::ColumnInfo;
 use serde::Deserialize;
 use serde_json::Value;
@@ -76,19 +77,6 @@ fn default_true() -> bool {
 
 fn default_rows_per_statement() -> usize {
     1
-}
-
-/// Quote a SQL identifier, doubling any embedded quote. Always quoting keeps
-/// mixed-case and reserved-word identifiers working without a keyword list.
-fn quote_ident(name: &str, out: &mut String) {
-    out.push('"');
-    for ch in name.chars() {
-        if ch == '"' {
-            out.push('"');
-        }
-        out.push(ch);
-    }
-    out.push('"');
 }
 
 /// Is `pg_type` a PostgreSQL array? `information_schema.udt_name` spells these
@@ -215,16 +203,16 @@ impl SqlExporter {
     fn build_insert_prefix(&self, columns: &[ColumnInfo]) -> String {
         let mut s = String::from("INSERT INTO ");
         if self.opts.include_schema {
-            quote_ident(&self.opts.schema, &mut s);
+            push_ident(&self.opts.schema, &mut s);
             s.push('.');
         }
-        quote_ident(&self.opts.table, &mut s);
+        push_ident(&self.opts.table, &mut s);
         s.push_str(" (");
         for (i, col) in columns.iter().enumerate() {
             if i > 0 {
                 s.push_str(", ");
             }
-            quote_ident(&col.name, &mut s);
+            push_ident(&col.name, &mut s);
         }
         s.push_str(") VALUES");
         s
@@ -326,6 +314,7 @@ mod tests {
             name: name.to_string(),
             data_type: data_type.to_string(),
             ordinal_position: None,
+            references: None,
         }
     }
 

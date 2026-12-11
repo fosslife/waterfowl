@@ -5,36 +5,77 @@ import {
   Circle,
   PanelLeftClose,
   PanelLeft,
+  MoreHorizontal,
 } from "lucide-react";
-import { NavLink, Outlet, useParams, useLocation } from "react-router-dom";
+import { NavLink, Outlet, useOutletContext } from "react-router-dom";
 import { useState, useEffect } from "react";
 import clsx from "clsx";
 import { useConnections } from "../context/ConnectionsContext";
-import { useNewConnectionModal } from "../context/NewConnectionModalContext";
+import { useConnectionActions } from "../context/ConnectionActionsContext";
+import { useWorkspaceLeave } from "../context/WorkspaceLeaveContext";
+import {
+  useConnectionMenu,
+  triggerProps,
+} from "../components/connection-menu/ConnectionMenu";
+import logoImg from "../assets/logo.png";
 import styles from "./AppLayout.module.css";
+
+/** How the open connection workspace is doing. */
+export interface WorkspaceStatus {
+  connectionId: string;
+  state: "connecting" | "connected" | "failed";
+}
+
+interface LayoutOutletContext {
+  reportWorkspace: (status: WorkspaceStatus | null) => void;
+}
+
+/**
+ * For the connection workspace: tell the layout how the connection is doing,
+ * or `null` when the workspace goes away. A no-op outside the layout.
+ */
+export function useReportWorkspace() {
+  return (
+    useOutletContext<LayoutOutletContext | undefined>()?.reportWorkspace ??
+    (() => {})
+  );
+}
 
 export function AppLayout() {
   const { connections } = useConnections();
-  const { openNewConnectionModal } = useNewConnectionModal();
-  const { id: activeConnectionId } = useParams();
-  const location = useLocation();
+  const { openNewConnection } = useConnectionActions();
+  const { leaveTo } = useWorkspaceLeave();
+  const connectionMenu = useConnectionMenu();
+  const [workspace, setWorkspace] = useState<WorkspaceStatus | null>(null);
 
-  const isInConnection = location.pathname.startsWith("/connection/");
+  // Leaving a connection closes it, which may roll back a transaction, so
+  // links out of a workspace go through leaveTo instead of navigating.
+  const guardedClick = (to: string) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    leaveTo(to);
+  };
   const [isCollapsed, setIsCollapsed] = useState(false);
 
+  // Make room for a workspace once it has connected, not on entering the
+  // route: a connection that failed shows only an error card, and the way
+  // out of it is another connection in this list, so open the list back up.
+  const workspaceState = workspace?.state;
   useEffect(() => {
-    if (isInConnection) {
-      setIsCollapsed(true);
-    }
-  }, [isInConnection]);
+    if (workspaceState === "connected") setIsCollapsed(true);
+    if (workspaceState === "failed") setIsCollapsed(false);
+  }, [workspaceState]);
 
   return (
     <div className={styles.layout}>
       <aside className={clsx(styles.sidebar, isCollapsed && styles.collapsed)}>
         <div className={styles.brand}>
-          <NavLink to="/" className={styles.logo}>
-            <span className={styles.logoText}>WF</span>
-            <div className={styles.logoPulse} />
+          <NavLink
+            to="/"
+            className={styles.logo}
+            onClick={guardedClick("/")}
+            aria-label="Waterfowl home"
+          >
+            <img src={logoImg} alt="Waterfowl" className={styles.logoImg} />
           </NavLink>
           {!isCollapsed && <span className={styles.brandName}>Waterfowl</span>}
 
@@ -68,7 +109,7 @@ export function AppLayout() {
 
           <button
             className={clsx(styles.navItem, styles.addNew)}
-            onClick={openNewConnectionModal}
+            onClick={openNewConnection}
             title="New Connection"
           >
             <Plus size={18} />
@@ -97,43 +138,67 @@ export function AppLayout() {
 
           <div className={styles.connectionsList}>
             {connections.map((conn) => (
-              <NavLink
-                key={conn.id}
-                to={`/connection/${conn.id}`}
-                className={({ isActive }) =>
-                  clsx(
-                    styles.navItem,
-                    styles.connectionItem,
-                    isActive && styles.active,
-                  )
-                }
-                title={
-                  isCollapsed
-                    ? `${conn.name} (${conn.host}:${conn.port})`
-                    : undefined
-                }
-              >
-                <div className={styles.connectionIcon}>
-                  <Database size={16} />
-                  <Circle
-                    size={6}
-                    className={clsx(
-                      styles.statusDot,
-                      activeConnectionId === conn.id && styles.statusConnected,
-                    )}
-                  />
-                </div>
-                {!isCollapsed && (
-                  <div className={styles.connectionInfo}>
-                    <span className={styles.connectionName}>{conn.name}</span>
-                    <span className={styles.connectionHost}>
-                      {conn.host}:{conn.port}
-                    </span>
+              <div key={conn.id} className={styles.connectionRow}>
+                <NavLink
+                  to={`/connection/${conn.id}`}
+                  onClick={guardedClick(`/connection/${conn.id}`)}
+                  onContextMenu={(e) =>
+                    connectionMenu.openAtPointer(e, conn.id)
+                  }
+                  className={({ isActive }) =>
+                    clsx(
+                      styles.navItem,
+                      styles.connectionItem,
+                      isActive && styles.active,
+                    )
+                  }
+                  title={
+                    isCollapsed
+                      ? `${conn.name} (${conn.host}:${conn.port})`
+                      : undefined
+                  }
+                >
+                  <div className={styles.connectionIcon}>
+                    <Database size={16} />
+                    <Circle
+                      size={6}
+                      className={clsx(
+                        styles.statusDot,
+                        workspace?.connectionId === conn.id &&
+                          workspace.state === "connected" &&
+                          styles.statusConnected,
+                        workspace?.connectionId === conn.id &&
+                          workspace.state === "failed" &&
+                          styles.statusFailed,
+                      )}
+                    />
                   </div>
+                  {!isCollapsed && (
+                    <div className={styles.connectionInfo}>
+                      <span className={styles.connectionName}>{conn.name}</span>
+                      <span className={styles.connectionHost}>
+                        {conn.host}:{conn.port}
+                      </span>
+                    </div>
+                  )}
+                </NavLink>
+                {!isCollapsed && (
+                  <button
+                    {...triggerProps}
+                    className={styles.moreBtn}
+                    data-open={connectionMenu.menuFor === conn.id || undefined}
+                    onClick={(e) => connectionMenu.openFromButton(e, conn.id)}
+                    title="Connection actions"
+                    aria-label={`Actions for ${conn.name}`}
+                    aria-haspopup="menu"
+                  >
+                    <MoreHorizontal size={14} />
+                  </button>
                 )}
-              </NavLink>
+              </div>
             ))}
           </div>
+          {connectionMenu.element}
         </nav>
 
         <div className={styles.footer}>
@@ -151,7 +216,11 @@ export function AppLayout() {
           isCollapsed && styles.contentWithCollapsedSidebar,
         )}
       >
-        <Outlet />
+        <Outlet
+          context={
+            { reportWorkspace: setWorkspace } satisfies LayoutOutletContext
+          }
+        />
       </main>
     </div>
   );

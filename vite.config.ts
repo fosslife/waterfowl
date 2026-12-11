@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";
@@ -30,15 +31,21 @@ export default defineConfig(async () => ({
   },
   resolve: {
     alias: {
-      "@": path.resolve(__dirname, "src"),
-      "@components": path.resolve(__dirname, "src/components"),
-      "@context": path.resolve(__dirname, "src/context"),
-      "@pages": path.resolve(__dirname, "src/pages"),
-      "@services": path.resolve(__dirname, "src/services"),
-      "@types": path.resolve(__dirname, "src/types"),
-      "@utils": path.resolve(__dirname, "src/utils"),
-      "@hooks": path.resolve(__dirname, "src/hooks"),
-      "@assets": path.resolve(__dirname, "src/assets"),
+      "@": path.resolve(import.meta.dirname, "src"),
+      "@components": path.resolve(import.meta.dirname, "src/components"),
+      "@context": path.resolve(import.meta.dirname, "src/context"),
+      "@pages": path.resolve(import.meta.dirname, "src/pages"),
+      "@services": path.resolve(import.meta.dirname, "src/services"),
+      "@types": path.resolve(import.meta.dirname, "src/types"),
+      "@utils": path.resolve(import.meta.dirname, "src/utils"),
+      "@hooks": path.resolve(import.meta.dirname, "src/hooks"),
+      "@assets": path.resolve(import.meta.dirname, "src/assets"),
     },
+  },
+
+  test: {
+    // Components render into a DOM; the pure-logic tests don't mind having one.
+    environment: "jsdom",
+    setupFiles: ["src/test/setup.ts"],
   },
 }));

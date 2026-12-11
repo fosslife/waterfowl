@@ -5,21 +5,33 @@
  */
 
 import Database from "@tauri-apps/plugin-sql";
+import { movePasswordsToKeychain } from "./secrets";
 
 const DB_NAME = "sqlite:waterfowl.db";
 
-let db: Database | null = null;
+let db: Promise<Database> | null = null;
 
 /**
- * Get the database instance, initializing if needed.
+ * Get the database instance, initializing if needed. Callers that arrive
+ * while it is still initializing wait for the same initialization, so nobody
+ * sees the database before its migrations have run.
  */
-export async function getDatabase(): Promise<Database> {
+export function getDatabase(): Promise<Database> {
   if (!db) {
-    console.log("intializing db with migrations");
-    db = await Database.load(DB_NAME);
-    await runMigrations(db);
+    db = initialize().catch((e) => {
+      // Let the next caller try again rather than fail forever.
+      db = null;
+      throw e;
+    });
   }
   return db;
+}
+
+async function initialize(): Promise<Database> {
+  const database = await Database.load(DB_NAME);
+  await runMigrations(database);
+  await movePasswordsToKeychain(database);
+  return database;
 }
 
 /**
@@ -83,6 +95,34 @@ const MIGRATIONS = [
         last_used_at TEXT NOT NULL,
         FOREIGN KEY (connection_id) REFERENCES connections(id) ON DELETE CASCADE
       );
+    `,
+  },
+  {
+    // 'prefer' is what every connection did before it could be chosen.
+    name: "002_connection_tls",
+    sql: `
+      ALTER TABLE connections ADD COLUMN ssl_mode TEXT NOT NULL DEFAULT 'prefer';
+      ALTER TABLE connections ADD COLUMN ssl_root_cert TEXT;
+    `,
+  },
+  {
+    // 0 or 1. Every connection could write before this existed.
+    name: "003_connection_read_only",
+    sql: `
+      ALTER TABLE connections ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
+  {
+    // The SSH password or key passphrase goes to the keychain, like the
+    // database password.
+    name: "004_connection_ssh_tunnel",
+    sql: `
+      ALTER TABLE connections ADD COLUMN ssh_enabled INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE connections ADD COLUMN ssh_host TEXT NOT NULL DEFAULT '';
+      ALTER TABLE connections ADD COLUMN ssh_port TEXT NOT NULL DEFAULT '22';
+      ALTER TABLE connections ADD COLUMN ssh_user TEXT NOT NULL DEFAULT '';
+      ALTER TABLE connections ADD COLUMN ssh_auth TEXT NOT NULL DEFAULT 'password';
+      ALTER TABLE connections ADD COLUMN ssh_key_path TEXT;
     `,
   },
 ];

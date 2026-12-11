@@ -2,21 +2,29 @@
 
 mod decode;
 mod exec;
+mod relation;
 mod session;
 mod stream;
+mod wire_text;
 
+use relation::RelationKind;
 pub use session::PgSession;
 pub use stream::StreamProgress;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
-use sqlx::{Connection, Row};
+use sqlx::{AssertSqlSafe, Connection, Row};
+
+use crate::sql::qualified;
 
 use crate::drivers::DatabaseDriver;
+use crate::ssh::Tunnel;
 use crate::types::{
-    ColumnFilter, ColumnInfo, ConnectionConfig, DatabaseInfo, EnumValues, FilterOperator,
-    FunctionInfo, IndexInfo, PaginatedTableData, QueryResult, SchemaObject, SchemaObjects,
-    SequenceInfo, TableColumn, TableStructure,
+    ColumnFilter, ConnectError, ConnectionConfig, DatabaseInfo, EnumValues, FunctionInfo,
+    IndexInfo, PaginatedTableData, QueryResult, SchemaObject, SchemaObjects, SequenceInfo,
+    TableColumn, TableStructure,
 };
 
 /// PostgreSQL driver wrapping a connection pool.
@@ -30,25 +38,184 @@ pub struct PostgresDriver {
     /// pinning one from the pool. Contains the password, exactly as the pool's
     /// own connect options already do.
     url: String,
+    /// The SSH tunnel `url` goes through, if the connection uses one. Shared
+    /// by every clone; closed with the connection.
+    tunnel: Option<Arc<Tunnel>>,
 }
 
 impl PostgresDriver {
     /// Establish a new connection to a PostgreSQL database.
-    pub async fn connect(config: &ConnectionConfig) -> Result<Self, String> {
-        let url = config.to_connection_url();
+    pub async fn connect(config: &ConnectionConfig) -> Result<Self, ConnectError> {
+        let (url, tunnel) = route(config).await?;
 
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect(&url)
-            .await
-            .map_err(|e| e.to_string())?;
+        // The probe proves the server reachable and the credentials good, so
+        // the pool can open its connections as queries need them.
+        let pool = match probe(config, &url, tunnel.as_deref()).await.and_then(|()| {
+            PgPoolOptions::new()
+                .max_connections(5)
+                .connect_lazy(&url)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(pool) => pool,
+            Err(e) => {
+                if let Some(tunnel) = &tunnel {
+                    tunnel.close().await;
+                }
+                return Err(e.into());
+            }
+        };
 
-        Ok(Self { pool, url })
+        Ok(Self { pool, url, tunnel })
     }
 
     /// Create a session that runs statements on a dedicated connection.
     pub fn open_session(&self) -> PgSession {
         PgSession::new(self.url.clone())
+    }
+
+    /// Check that `config` can connect, without keeping the connection.
+    /// An associated function rather than part of `DatabaseDriver`, which is
+    /// for drivers that are already connected.
+    pub async fn test_connection(config: &ConnectionConfig) -> Result<String, ConnectError> {
+        let (url, tunnel) = route(config).await?;
+        let outcome = probe(config, &url, tunnel.as_deref()).await;
+        if let Some(tunnel) = &tunnel {
+            tunnel.close().await;
+        }
+        outcome?;
+        Ok("Connection successful".to_string())
+    }
+}
+
+/// The URL to connect with, and the SSH tunnel it goes through when the
+/// connection uses one.
+async fn route(config: &ConnectionConfig) -> Result<(String, Option<Arc<Tunnel>>), ConnectError> {
+    let Some(ssh) = &config.ssh else {
+        return Ok((config.to_connection_url(), None));
+    };
+    if config.is_socket() {
+        return Err(
+            "A Unix socket can't be reached through an SSH tunnel. Enter the \
+                    database's host as the SSH server sees it, such as localhost."
+                .into(),
+        );
+    }
+    let host = config.host.trim();
+    if host.is_empty() {
+        return Err(
+            "Enter the database's host as the SSH server sees it, such as localhost.".into(),
+        );
+    }
+    let port = config
+        .port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| format!("The port {:?} isn't a number from 1 to 65535.", config.port))?;
+    let files = config
+        .host_keys
+        .clone()
+        .ok_or("No known_hosts file to check the SSH server's host key against.")?;
+    let tunnel = Tunnel::open(ssh, files, host, port).await?;
+    Ok((
+        config.to_tunneled_url(tunnel.local_port()),
+        Some(Arc::new(tunnel)),
+    ))
+}
+
+/// How long to wait for a server to accept a connection before giving up.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Open one connection and close it again, to check a server is reachable and
+/// accepts the credentials.
+///
+/// This deliberately avoids `PgPoolOptions::connect`: the pool retries
+/// "connection refused" until its acquire deadline (30s by default) and then
+/// reports only `PoolTimedOut`, so a wrong port meant half a minute of waiting
+/// followed by a message that hid the cause. A single attempt fails fast with
+/// the real error, and the timeout bounds an unreachable host.
+///
+/// Through a tunnel, a failure to reach the database through the SSH server
+/// is reported instead of sqlx's error, which only sees the socket close.
+async fn probe(
+    config: &ConnectionConfig,
+    url: &str,
+    tunnel: Option<&Tunnel>,
+) -> Result<(), String> {
+    check_ca_file(config)?;
+    match tokio::time::timeout(CONNECT_TIMEOUT, sqlx::PgConnection::connect(url)).await {
+        Ok(Ok(conn)) => {
+            let _ = conn.close().await;
+            Ok(())
+        }
+        Ok(Err(e)) => Err(tunnel.and_then(Tunnel::take_last_error).unwrap_or_else(|| {
+            explain_read_only_error(config, explain_tls_error(config, e.to_string()))
+        })),
+        Err(_) => Err(format!(
+            "Timed out after {}s connecting to {}:{}. Check the host and port, \
+             and that the server is reachable from this machine.",
+            CONNECT_TIMEOUT.as_secs(),
+            config.host,
+            config.port
+        )),
+    }
+}
+
+/// Fail early, and say why, when the CA file can't be read. sqlx reads it
+/// only once the server has agreed to TLS, and then reports just the OS
+/// error ("No such file or directory"), without saying which file.
+fn check_ca_file(config: &ConnectionConfig) -> Result<(), String> {
+    match config.ca_file() {
+        Some(path) => std::fs::File::open(path)
+            .map(drop)
+            .map_err(|e| format!("Can't read the CA certificate file {path}: {e}")),
+        None => Ok(()),
+    }
+}
+
+/// Add what to do about a TLS failure to sqlx's message for it.
+fn explain_tls_error(config: &ConnectionConfig, error: String) -> String {
+    let hint = if error.contains("server does not support TLS") {
+        "The server doesn't accept encrypted connections. Enable TLS on the \
+         server, or set the TLS mode to Prefer or Disable."
+    } else if error.contains("UnknownIssuer") {
+        if config.ca_file().is_some() {
+            "The server's certificate isn't signed by the CA certificate \
+             file chosen, nor by a public CA."
+        } else {
+            "The server's certificate isn't signed by a public CA. Choose \
+             the CA certificate file your provider or administrator gives \
+             out, or set the TLS mode to Require to encrypt without checking \
+             the certificate."
+        }
+    } else if error.contains("not valid for name") || error.contains("NotValidForName") {
+        "The server's certificate doesn't name this host. Connect using a \
+         host name the certificate lists, or set the TLS mode to Verify CA \
+         to skip the host name check."
+    } else if error.contains("certificate expired") || error.contains("Expired") {
+        "The server's certificate has expired."
+    } else {
+        return error;
+    };
+    format!("{error}. {hint}")
+}
+
+/// Say why a read-only connection fails where a writable one wouldn't. Read-only
+/// mode is sent as the `options` startup parameter, which connection poolers
+/// such as PgBouncer refuse unless configured to ignore it ("unsupported
+/// startup parameter: options").
+fn explain_read_only_error(config: &ConnectionConfig, error: String) -> String {
+    if config.read_only && error.contains("unsupported startup parameter") {
+        format!(
+            "{error}. Read-only mode is sent as the \"options\" startup \
+             parameter, which this server or connection pooler doesn't accept. \
+             Connect to the database directly rather than through the pooler, \
+             or turn read-only off and connect as a user without write \
+             privileges."
+        )
+    } else {
+        error
     }
 }
 
@@ -74,7 +241,7 @@ fn pg_cast_target(udt_name_upper: &str, udt_name_original: &str, udt_schema: &st
         | "CHAR" | "BPCHAR" | "NAME" | "CITEXT" => pg_cast_type(udt_name_upper),
         // User-defined type — qualify with the schema where the type lives, and use
         // the original-case name so quoted identifiers match.
-        _ => format!("\"{}\".\"{}\"", udt_schema, udt_name_original),
+        _ => qualified(udt_schema, udt_name_original),
     }
 }
 
@@ -119,19 +286,6 @@ fn pg_cast_type(udt_name: &str) -> String {
 
 #[async_trait]
 impl DatabaseDriver for PostgresDriver {
-    async fn test_connection(config: &ConnectionConfig) -> Result<String, String> {
-        let url = config.to_connection_url();
-
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&url)
-            .await
-            .map_err(|e| e.to_string())?;
-
-        pool.close().await;
-        Ok("Connection successful".to_string())
-    }
-
     async fn get_schemas(&self) -> Result<Vec<String>, String> {
         let rows = sqlx::query(
             r#"
@@ -176,77 +330,8 @@ impl DatabaseDriver for PostgresDriver {
         limit: i64,
         offset: i64,
     ) -> Result<PaginatedTableData, String> {
-        // Sanitize table and schema names
-        if !table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid table name".to_string());
-        }
-        if !schema.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid schema name".to_string());
-        }
-
-        // Fetch column metadata with ordinal positions (preserves schema order)
-        let column_rows = sqlx::query(
-            r#"
-            SELECT column_name, udt_name, ordinal_position
-            FROM information_schema.columns
-            WHERE table_schema = $1 AND table_name = $2
-            ORDER BY ordinal_position
-            "#,
-        )
-        .bind(schema)
-        .bind(table)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let ordered_columns: Vec<ColumnInfo> = column_rows
-            .iter()
-            .map(|r| {
-                let name: String = r.get("column_name");
-                let data_type: String = r.get("udt_name");
-                let ordinal: i32 = r.get("ordinal_position");
-                ColumnInfo {
-                    name,
-                    data_type: data_type.to_uppercase(),
-                    ordinal_position: Some(ordinal),
-                }
-            })
-            .collect();
-
-        // Get estimated total count from pg_class (O(1) catalog lookup).
-        // This avoids a full sequential scan that COUNT(*) would require on
-        // large tables due to PostgreSQL's MVCC.
-        let count_row = sqlx::query(
-            r#"
-            SELECT c.reltuples::bigint AS estimate
-            FROM pg_class c
-            JOIN pg_namespace n ON n.oid = c.relnamespace
-            WHERE c.relname = $1 AND n.nspname = $2
-            "#,
-        )
-        .bind(table)
-        .bind(schema)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-        let total_count: i64 = count_row.try_get::<i64, _>("estimate").unwrap_or(0).max(0);
-
-        // Fetch paginated data
-        let rows = sqlx::query(&format!(
-            "SELECT * FROM \"{}\".\"{}\" LIMIT {} OFFSET {}",
-            schema, table, limit, offset
-        ))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let (results, columns_info) = decode::decode_rows(&rows, Some(ordered_columns));
-
-        Ok(PaginatedTableData {
-            rows: results,
-            total_count,
-            columns: columns_info,
-        })
+        self.read_page(schema, table, RelationKind::Table, &[], limit, offset)
+            .await
     }
 
     async fn get_database_info(&self, schema: &str) -> Result<DatabaseInfo, String> {
@@ -421,70 +506,8 @@ impl DatabaseDriver for PostgresDriver {
         limit: i64,
         offset: i64,
     ) -> Result<PaginatedTableData, String> {
-        // Sanitize view and schema names
-        if !view.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid view name".to_string());
-        }
-        if !schema.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid schema name".to_string());
-        }
-
-        // Fetch column metadata with ordinal positions (views also have columns in information_schema)
-        let column_rows = sqlx::query(
-            r#"
-            SELECT column_name, udt_name, ordinal_position
-            FROM information_schema.columns
-            WHERE table_schema = $1 AND table_name = $2
-            ORDER BY ordinal_position
-            "#,
-        )
-        .bind(schema)
-        .bind(view)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let ordered_columns: Vec<ColumnInfo> = column_rows
-            .iter()
-            .map(|r| {
-                let name: String = r.get("column_name");
-                let data_type: String = r.get("udt_name");
-                let ordinal: i32 = r.get("ordinal_position");
-                ColumnInfo {
-                    name,
-                    data_type: data_type.to_uppercase(),
-                    ordinal_position: Some(ordinal),
-                }
-            })
-            .collect();
-
-        // Get total count (may fail for complex views)
-        let count_result =
-            sqlx::query(&format!("SELECT COUNT(*) FROM \"{}\".\"{}\"", schema, view))
-                .fetch_one(&self.pool)
-                .await;
-
-        let total_count: i64 = match count_result {
-            Ok(row) => row.get(0),
-            Err(_) => -1, // Indicate unknown count
-        };
-
-        // Fetch paginated data (read-only)
-        let rows = sqlx::query(&format!(
-            "SELECT * FROM \"{}\".\"{}\" LIMIT {} OFFSET {}",
-            schema, view, limit, offset
-        ))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let (results, columns_info) = decode::decode_rows(&rows, Some(ordered_columns));
-
-        Ok(PaginatedTableData {
-            rows: results,
-            total_count,
-            columns: columns_info,
-        })
+        self.read_page(schema, view, RelationKind::View, &[], limit, offset)
+            .await
     }
 
     async fn get_function_info(
@@ -564,10 +587,10 @@ impl DatabaseDriver for PostgresDriver {
         .map_err(|e| format!("Sequence not found: {}", e))?;
 
         // Get current value using dynamic SQL
-        let current_row = sqlx::query(&format!(
-            "SELECT last_value FROM \"{}\".\"{}\"",
-            schema, sequence_name
-        ))
+        let current_row = sqlx::query(AssertSqlSafe(format!(
+            "SELECT last_value FROM {}",
+            qualified(schema, sequence_name)
+        )))
         .fetch_one(&self.pool)
         .await;
 
@@ -596,52 +619,53 @@ impl DatabaseDriver for PostgresDriver {
         table: &str,
         schema: &str,
     ) -> Result<TableStructure, String> {
-        // Get columns with detailed information
+        // Key flags and foreign keys come from `pg_catalog`, matched by
+        // attribute number. `information_schema`'s constraint views join on
+        // constraint names, which are only unique per table, and pair every
+        // column of a multi-column key with every referenced column: both
+        // multiplied the column rows.
         let column_rows = sqlx::query(
             r#"
-            SELECT 
+            SELECT
                 c.column_name,
                 c.data_type,
                 c.is_nullable = 'YES' as nullable,
                 c.column_default,
                 c.character_maximum_length::int,
                 c.numeric_precision::int,
-                col_description(
-                    (quote_ident($2) || '.' || quote_ident($1))::regclass::oid,
-                    c.ordinal_position
-                ) as description,
-                COALESCE(pk.is_pk, false) as is_primary_key,
-                COALESCE(uq.is_unique, false) as is_unique,
-                fk.foreign_table
+                col_description(a.attrelid, a.attnum) as description,
+                EXISTS (
+                    SELECT 1 FROM pg_constraint con
+                    WHERE con.conrelid = a.attrelid
+                      AND con.contype = 'p'
+                      AND a.attnum = ANY (con.conkey)
+                ) as is_primary_key,
+                EXISTS (
+                    SELECT 1 FROM pg_constraint con
+                    WHERE con.conrelid = a.attrelid
+                      AND con.contype = 'u'
+                      AND a.attnum = ANY (con.conkey)
+                ) as is_unique,
+                -- Each column of a foreign key paired with the referenced
+                -- column at the same position.
+                (
+                    SELECT string_agg(
+                        DISTINCT rn.nspname || '.' || rc.relname || '(' || ra.attname || ')',
+                        ', '
+                    )
+                    FROM pg_constraint con
+                    CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS k(attnum, ref_attnum)
+                    JOIN pg_class rc     ON rc.oid = con.confrelid
+                    JOIN pg_namespace rn ON rn.oid = rc.relnamespace
+                    JOIN pg_attribute ra ON ra.attrelid = con.confrelid AND ra.attnum = k.ref_attnum
+                    WHERE con.conrelid = a.attrelid
+                      AND con.contype = 'f'
+                      AND k.attnum = a.attnum
+                ) as foreign_table
             FROM information_schema.columns c
-            LEFT JOIN (
-                SELECT kcu.column_name, true as is_pk
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu 
-                    ON tc.constraint_name = kcu.constraint_name
-                    AND tc.table_schema = kcu.table_schema
-                WHERE tc.table_schema = $2 AND tc.table_name = $1 AND tc.constraint_type = 'PRIMARY KEY'
-            ) pk ON c.column_name = pk.column_name
-            LEFT JOIN (
-                SELECT kcu.column_name, true as is_unique
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu 
-                    ON tc.constraint_name = kcu.constraint_name
-                    AND tc.table_schema = kcu.table_schema
-                WHERE tc.table_schema = $2 AND tc.table_name = $1 AND tc.constraint_type = 'UNIQUE'
-            ) uq ON c.column_name = uq.column_name
-            LEFT JOIN (
-                SELECT 
-                    kcu.column_name,
-                    ccu.table_schema || '.' || ccu.table_name || '(' || ccu.column_name || ')' as foreign_table
-                FROM information_schema.table_constraints tc
-                JOIN information_schema.key_column_usage kcu 
-                    ON tc.constraint_name = kcu.constraint_name
-                    AND tc.table_schema = kcu.table_schema
-                JOIN information_schema.constraint_column_usage ccu 
-                    ON tc.constraint_name = ccu.constraint_name
-                WHERE tc.table_schema = $2 AND tc.table_name = $1 AND tc.constraint_type = 'FOREIGN KEY'
-            ) fk ON c.column_name = fk.column_name
+            JOIN pg_namespace n ON n.nspname = c.table_schema
+            JOIN pg_class t     ON t.relnamespace = n.oid AND t.relname = c.table_name
+            JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = c.column_name
             WHERE c.table_schema = $2 AND c.table_name = $1
             ORDER BY c.ordinal_position
             "#,
@@ -745,290 +769,8 @@ impl DatabaseDriver for PostgresDriver {
         offset: i64,
         filters: &[ColumnFilter],
     ) -> Result<PaginatedTableData, String> {
-        // Sanitize table and schema names
-        if !table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid table name".to_string());
-        }
-        if !schema.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid schema name".to_string());
-        }
-
-        // Fetch column metadata. We grab `udt_schema` too so that casts to user-defined
-        // types (enums etc.) can be schema-qualified — otherwise Postgres errors with
-        // "type \"foo\" does not exist" when the type's schema isn't on search_path.
-        let column_rows = sqlx::query(
-            r#"
-            SELECT column_name, udt_name, udt_schema, ordinal_position
-            FROM information_schema.columns
-            WHERE table_schema = $1 AND table_name = $2
-            ORDER BY ordinal_position
-            "#,
-        )
-        .bind(schema)
-        .bind(table)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| e.to_string())?;
-
-        let ordered_columns: Vec<ColumnInfo> = column_rows
-            .iter()
-            .map(|r| {
-                let name: String = r.get("column_name");
-                let data_type: String = r.get("udt_name");
-                let ordinal: i32 = r.get("ordinal_position");
-                ColumnInfo {
-                    name,
-                    data_type: data_type.to_uppercase(),
-                    ordinal_position: Some(ordinal),
-                }
-            })
-            .collect();
-
-        // Build column type lookup: column_name -> udt_name (uppercased)
-        let column_type_map: std::collections::HashMap<&str, &str> = ordered_columns
-            .iter()
-            .map(|c| (c.name.as_str(), c.data_type.as_str()))
-            .collect();
-
-        // Parallel map: column_name -> (udt_name_original_case, udt_schema). We need the
-        // original-case udt_name because user-defined type names are case-sensitive in
-        // pg_type — uppercasing/lowercasing for display would break casts.
-        let column_udt_map: std::collections::HashMap<String, (String, String)> = column_rows
-            .iter()
-            .map(|r| {
-                let name: String = r.get("column_name");
-                let udt_name: String = r.get("udt_name");
-                let udt_schema: String = r.get("udt_schema");
-                (name, (udt_name, udt_schema))
-            })
-            .collect();
-
-        // Build valid column name set for validation
-        let valid_columns: std::collections::HashSet<&str> =
-            column_type_map.keys().copied().collect();
-
-        // Build WHERE clause from filters using parameterized queries
-        let mut where_clauses: Vec<String> = Vec::new();
-        let mut bind_values: Vec<String> = Vec::new();
-        let mut param_index: usize = 1; // Parameters start at $1 (schema/table are string-interpolated, not bound)
-
-        for filter in filters {
-            // Validate column name against schema
-            if !valid_columns.contains(filter.column.as_str()) {
-                continue; // Skip invalid column names silently
-            }
-
-            let col_quoted = format!("\"{}\"", filter.column);
-            let col_type = column_type_map
-                .get(filter.column.as_str())
-                .copied()
-                .unwrap_or("TEXT");
-            let is_text_type = matches!(
-                col_type,
-                "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "CITEXT"
-            );
-
-            match filter.operator {
-                FilterOperator::IsNull => {
-                    where_clauses.push(format!("{} IS NULL", col_quoted));
-                }
-                FilterOperator::IsNotNull => {
-                    where_clauses.push(format!("{} IS NOT NULL", col_quoted));
-                }
-                // ILIKE operators: always cast column to text (can't use B-tree indexes for
-                // pattern matching anyway, and the user explicitly wants string matching)
-                FilterOperator::Contains => {
-                    if let Some(ref val) = filter.value {
-                        where_clauses.push(format!("{}::text ILIKE ${}", col_quoted, param_index));
-                        bind_values.push(format!("%{}%", val));
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::StartsWith => {
-                    if let Some(ref val) = filter.value {
-                        where_clauses.push(format!("{}::text ILIKE ${}", col_quoted, param_index));
-                        bind_values.push(format!("{}%", val));
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::EndsWith => {
-                    if let Some(ref val) = filter.value {
-                        where_clauses.push(format!("{}::text ILIKE ${}", col_quoted, param_index));
-                        bind_values.push(format!("%{}", val));
-                        param_index += 1;
-                    }
-                }
-                // Exact / comparison operators: cast the parameter to the column's type
-                // so Postgres can use B-tree indexes on the column
-                FilterOperator::Equals => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} = ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} = ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::NotEquals => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} != ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} != ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::GreaterThan => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} > ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} > ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::LessThan => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} < ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} < ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::GreaterThanOrEqual => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} >= ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} >= ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-                FilterOperator::LessThanOrEqual => {
-                    if let Some(ref val) = filter.value {
-                        if is_text_type {
-                            where_clauses.push(format!("{} <= ${}", col_quoted, param_index));
-                        } else {
-                            let (udt_name_orig, udt_schema) = column_udt_map
-                                .get(filter.column.as_str())
-                                .map(|(n, s)| (n.as_str(), s.as_str()))
-                                .unwrap_or((col_type, "pg_catalog"));
-                            let cast = pg_cast_target(col_type, udt_name_orig, udt_schema);
-                            where_clauses
-                                .push(format!("{} <= ${}::{}", col_quoted, param_index, cast));
-                        }
-                        bind_values.push(val.clone());
-                        param_index += 1;
-                    }
-                }
-            }
-        }
-
-        let where_sql = if where_clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", where_clauses.join(" AND "))
-        };
-
-        let qualified_table = format!("\"{}\".\"{}\"", schema, table);
-
-        // When no filters are active, use the fast pg_class.reltuples estimate
-        // instead of COUNT(*) which requires a full table scan.
-        let total_count: i64 = if where_clauses.is_empty() {
-            let count_row = sqlx::query(
-                r#"
-                SELECT c.reltuples::bigint AS estimate
-                FROM pg_class c
-                JOIN pg_namespace n ON n.oid = c.relnamespace
-                WHERE c.relname = $1 AND n.nspname = $2
-                "#,
-            )
-            .bind(table)
-            .bind(schema)
-            .fetch_one(&self.pool)
+        self.read_page(schema, table, RelationKind::Table, filters, limit, offset)
             .await
-            .map_err(|e| e.to_string())?;
-            count_row.try_get::<i64, _>("estimate").unwrap_or(0).max(0)
-        } else {
-            // Filters applied — exact count is needed
-            let count_sql = format!("SELECT COUNT(*) FROM {}{}", qualified_table, where_sql);
-            let mut count_query = sqlx::query(&count_sql);
-            for val in &bind_values {
-                count_query = count_query.bind(val);
-            }
-            let count_row = count_query
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            count_row.get(0)
-        };
-
-        // Fetch filtered paginated data
-        let data_sql = format!(
-            "SELECT * FROM {}{} LIMIT {} OFFSET {}",
-            qualified_table, where_sql, limit, offset
-        );
-        eprintln!(
-            "[get_filtered_table_data] SQL: {} | binds: {:?}",
-            data_sql, bind_values
-        );
-        let mut data_query = sqlx::query(&data_sql);
-        for val in &bind_values {
-            data_query = data_query.bind(val);
-        }
-        let rows = data_query.fetch_all(&self.pool).await.map_err(|e| {
-            eprintln!("[get_filtered_table_data] error: {}", e);
-            e.to_string()
-        })?;
-
-        let (results, columns_info) = decode::decode_rows(&rows, Some(ordered_columns));
-
-        Ok(PaginatedTableData {
-            rows: results,
-            total_count,
-            columns: columns_info,
-        })
     }
 
     async fn get_enum_values(
@@ -1077,5 +819,629 @@ impl DatabaseDriver for PostgresDriver {
 
     async fn close(&self) {
         self.pool.close().await;
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.close().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn config_for_port(port: &str) -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "probe".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: port.to_string(),
+            user: "postgres".to_string(),
+            password: None,
+            database: "postgres".to_string(),
+            driver: "postgres".to_string(),
+            default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
+            read_only: false,
+            ssh: None,
+            host_keys: None,
+        }
+    }
+
+    /// Nothing listens on port 1, so the OS refuses at once. Through the pool
+    /// that used to be retried for 30s and then surface as `PoolTimedOut`.
+    #[tokio::test]
+    async fn refused_port_fails_fast_with_the_real_error() {
+        let started = Instant::now();
+        let err = PostgresDriver::test_connection(&config_for_port("1"))
+            .await
+            .unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().to_lowercase().contains("refused"),
+            "got: {err}"
+        );
+
+        let err = PostgresDriver::connect(&config_for_port("1"))
+            .await
+            .err()
+            .expect("connect should fail");
+        assert!(
+            err.to_string().to_lowercase().contains("refused"),
+            "got: {err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod dev_database_tests {
+    use super::*;
+
+    /// Matches `dev/compose.yaml` and `dev/seed.ts`.
+    const DEV_DATABASE_URL: &str = "postgresql://postgres:postgres@localhost:5432/waterfowl_test";
+
+    /// A role whose password breaks an unencoded URL in every way it can:
+    /// `/` and `?` and `#` end the authority early, `@` moves the host, `:`
+    /// and `%` confuse the userinfo.
+    #[tokio::test]
+    async fn password_with_url_special_characters_connects() {
+        let admin = match PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect(DEV_DATABASE_URL)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(e) => {
+                crate::test_support::dev_database_unreachable(e);
+                return;
+            }
+        };
+
+        let role = "waterfowl_url_probe";
+        let password = "p@ss/w#rd?:%&=";
+        // DDL takes no bind parameters; the literal is quoted by doubling `'`.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD '{}';",
+            password.replace('\'', "''")
+        )))
+        .execute(&admin)
+        .await
+        .expect("create role");
+
+        let config = ConnectionConfig {
+            id: None,
+            name: "probe".to_string(),
+            host: "localhost".to_string(),
+            port: "5432".to_string(),
+            user: role.to_string(),
+            password: Some(password.to_string()),
+            database: "waterfowl_test".to_string(),
+            driver: "postgres".to_string(),
+            default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
+            read_only: false,
+            ssh: None,
+            host_keys: None,
+        };
+        // The pool connects lazily, so query through it before dropping the
+        // role: that proves the pool's own logins work, not just the probe.
+        let outcome = match PostgresDriver::connect(&config).await {
+            Ok(driver) => {
+                let schemas = driver.get_schemas().await;
+                driver.pool.close().await;
+                schemas.map_err(|e| format!("query over the pool: {e}"))
+            }
+            Err(e) => Err(format!("connect: {e}")),
+        };
+
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE IF EXISTS {role};")))
+            .execute(&admin)
+            .await
+            .expect("drop role");
+
+        let schemas = outcome.expect("special-character password");
+        assert!(schemas.iter().any(|s| s == "public"));
+    }
+
+    fn dev_config() -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "dev".to_string(),
+            host: "localhost".to_string(),
+            port: "5432".to_string(),
+            user: "postgres".to_string(),
+            password: Some("postgres".to_string()),
+            database: "waterfowl_test".to_string(),
+            driver: "postgres".to_string(),
+            default_schema: "public".to_string(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
+            read_only: false,
+            ssh: None,
+            host_keys: None,
+        }
+    }
+
+    /// A multi-column foreign key, plus a same-named constraint on another
+    /// table, used to multiply the column rows: one row per (column,
+    /// referenced column) pair, and a reference borrowed from the other
+    /// table's constraint.
+    #[tokio::test]
+    async fn table_structure_has_one_row_per_column_with_paired_references() {
+        let driver = match PostgresDriver::connect(&dev_config()).await {
+            Ok(driver) => driver,
+            Err(e) => {
+                crate::test_support::dev_database_unreachable(e);
+                return;
+            }
+        };
+
+        let schema = "waterfowl_structure_probe";
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "DROP SCHEMA IF EXISTS {schema} CASCADE;
+             CREATE SCHEMA {schema};
+             CREATE TABLE {schema}.parent (a int, b int, PRIMARY KEY (a, b));
+             CREATE TABLE {schema}.child (
+                 id int PRIMARY KEY,
+                 pa int,
+                 pb int UNIQUE,
+                 CONSTRAINT shared_name FOREIGN KEY (pb, pa) REFERENCES {schema}.parent (b, a)
+             );
+             CREATE TABLE {schema}.other (
+                 x int PRIMARY KEY,
+                 CONSTRAINT shared_name FOREIGN KEY (x) REFERENCES {schema}.child (id)
+             );"
+        )))
+        .execute(&driver.pool)
+        .await
+        .expect("create probe schema");
+
+        let child = driver.get_table_structure("child", schema).await;
+        let parent = driver.get_table_structure("parent", schema).await;
+
+        sqlx::raw_sql(AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE;")))
+            .execute(&driver.pool)
+            .await
+            .expect("drop probe schema");
+
+        let summary = |s: TableStructure| -> Vec<(String, bool, bool, Option<String>)> {
+            s.columns
+                .into_iter()
+                .map(|c| (c.name, c.is_primary_key, c.is_unique, c.foreign_key))
+                .collect()
+        };
+        let fk = |col: &str| Some(format!("{schema}.parent({col})"));
+
+        assert_eq!(
+            summary(child.expect("child structure")),
+            vec![
+                ("id".to_string(), true, false, None),
+                ("pa".to_string(), false, false, fk("a")),
+                ("pb".to_string(), false, true, fk("b")),
+            ]
+        );
+        assert_eq!(
+            summary(parent.expect("parent structure")),
+            vec![
+                ("a".to_string(), true, false, None),
+                ("b".to_string(), true, false, None),
+            ]
+        );
+    }
+
+    /// A read-only connection's pool and editor sessions both refuse writes,
+    /// and a session keeps refusing after `RESET ALL` or `DISCARD ALL`.
+    #[tokio::test]
+    async fn read_only_connection_refuses_writes() {
+        let config = ConnectionConfig {
+            read_only: true,
+            ..dev_config()
+        };
+        let driver = match PostgresDriver::connect(&config).await {
+            Ok(driver) => driver,
+            Err(e) => {
+                crate::test_support::dev_database_unreachable(e);
+                return;
+            }
+        };
+        let table = "waterfowl_read_only_probe";
+        let create = format!("CREATE TABLE {table} (id int)");
+        let session = driver.open_session();
+
+        let pooled = driver.execute_query(&create).await;
+        let read = driver.execute_query("SELECT 1").await;
+        let mut in_session = vec![session.execute_query(&create).await.map(|(r, _)| r)];
+        for reset in ["RESET ALL", "DISCARD ALL"] {
+            session.execute_query(reset).await.expect(reset);
+            in_session.push(session.execute_query(&create).await.map(|(r, _)| r));
+        }
+        session.close().await;
+        driver.pool.close().await;
+
+        // Should any of them have got through, don't leave the table behind.
+        if let Ok(writer) = PostgresDriver::connect(&dev_config()).await {
+            let _ = writer
+                .execute_query(&format!("DROP TABLE IF EXISTS {table}"))
+                .await;
+            writer.pool.close().await;
+        }
+
+        read.expect("reads still work");
+        for outcome in std::iter::once(pooled).chain(in_session) {
+            let err = outcome.err().expect("write should be refused");
+            assert!(err.contains("read-only transaction"), "got: {err}");
+        }
+    }
+
+    /// The pooled path: a truncated result's connection must not go back to
+    /// the pool, where the next query would wait for it to drain.
+    #[tokio::test]
+    async fn truncated_pool_query_does_not_stall_the_next_one() {
+        let driver = match PostgresDriver::connect(&dev_config()).await {
+            Ok(driver) => driver,
+            Err(e) => {
+                crate::test_support::dev_database_unreachable(e);
+                return;
+            }
+        };
+
+        let result = driver
+            .execute_query("SELECT generate_series(1, 200000000)")
+            .await
+            .expect("huge select");
+        assert!(result.truncated);
+
+        // Several in a row, so an idle poisoned connection can't be skipped
+        // by luck.
+        for _ in 0..5 {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                driver.execute_query("SELECT 1"),
+            )
+            .await
+            .expect("next query stalled behind the truncated result")
+            .expect("SELECT 1");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use crate::types::SslMode;
+
+    fn config(mode: SslMode, ca: Option<&str>) -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "t".into(),
+            host: "db.example.com".into(),
+            port: "5432".into(),
+            user: "postgres".into(),
+            password: None,
+            database: "postgres".into(),
+            driver: "postgres".into(),
+            default_schema: "public".into(),
+            ssl_mode: mode,
+            ssl_root_cert: ca.map(str::to_string),
+            read_only: false,
+            ssh: None,
+            host_keys: None,
+        }
+    }
+
+    #[test]
+    fn a_pooler_refusing_read_only_says_so() {
+        let error = "error returned from database: unsupported startup parameter: options";
+        let read_only = ConnectionConfig {
+            read_only: true,
+            ..config(SslMode::Prefer, None)
+        };
+        let explained = explain_read_only_error(&read_only, error.to_string());
+        assert!(explained.starts_with(error), "{explained}");
+        assert!(explained.contains("turn read-only off"), "{explained}");
+        assert_eq!(
+            explain_read_only_error(&config(SslMode::Prefer, None), error.to_string()),
+            error
+        );
+    }
+
+    #[test]
+    fn a_missing_ca_file_is_named() {
+        let err = check_ca_file(&config(SslMode::VerifyFull, Some("/nope/ca.pem"))).unwrap_err();
+        assert!(err.contains("/nope/ca.pem"), "{err}");
+        // Not read at all when the mode doesn't verify.
+        assert!(check_ca_file(&config(SslMode::Require, Some("/nope/ca.pem"))).is_ok());
+    }
+
+    /// The messages are what sqlx and rustls gave against a real server.
+    #[test]
+    fn tls_failures_say_what_to_do() {
+        let cases = [
+            (
+                config(SslMode::Require, None),
+                "error occurred while attempting to establish a TLS connection: server does not support TLS",
+                "set the TLS mode to Prefer",
+            ),
+            (
+                config(SslMode::VerifyCa, None),
+                "error communicating with database: invalid peer certificate: UnknownIssuer",
+                "Choose the CA certificate file",
+            ),
+            (
+                config(SslMode::VerifyCa, Some("/ca.pem")),
+                "error communicating with database: invalid peer certificate: UnknownIssuer",
+                "isn't signed by the CA certificate file chosen",
+            ),
+            (
+                config(SslMode::VerifyFull, Some("/ca.pem")),
+                "error communicating with database: invalid peer certificate: certificate not valid \
+                 for name \"127.0.0.1\"; certificate is only valid for DnsName(\"localhost\")",
+                "set the TLS mode to Verify CA",
+            ),
+        ];
+        for (config, error, hint) in cases {
+            let explained = explain_tls_error(&config, error.to_string());
+            assert!(explained.starts_with(error), "{explained}");
+            assert!(explained.contains(hint), "{explained}");
+        }
+        let other = "password authentication failed for user \"postgres\"";
+        assert_eq!(
+            explain_tls_error(&config(SslMode::Require, None), other.into()),
+            other
+        );
+    }
+}
+
+/// Tunnels through the dev SSH server (`ssh` in `dev/compose.yaml`) to the
+/// dev database, which it reaches as `host.docker.internal:5432`.
+#[cfg(test)]
+mod ssh_tunnel_tests {
+    use super::*;
+    use crate::ssh::{HostKeyFiles, trust_host_key};
+    use crate::test_support::{ScratchDir, dev_database_unreachable, dev_ssh_file};
+    use crate::types::{SshAuth, SshConfig, UnknownHostKey};
+
+    struct Trust {
+        _dir: ScratchDir,
+        files: HostKeyFiles,
+    }
+
+    fn untrusted() -> Trust {
+        let dir = ScratchDir::new("waterfowl-ssh-test");
+        let files = HostKeyFiles {
+            app: dir.join("known_hosts"),
+            user: None,
+        };
+        Trust { _dir: dir, files }
+    }
+
+    fn config(
+        trust: &Trust,
+        auth: SshAuth,
+        key: Option<&str>,
+        secret: Option<&str>,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "tunnel".into(),
+            host: "host.docker.internal".into(),
+            port: "5432".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            database: "waterfowl_test".into(),
+            driver: "postgres".into(),
+            default_schema: "public".into(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
+            read_only: false,
+            ssh: Some(SshConfig {
+                host: "localhost".into(),
+                port: "2222".into(),
+                user: "waterfowl".into(),
+                auth,
+                key_path: key.map(dev_ssh_file),
+                secret: secret.map(str::to_string),
+            }),
+            host_keys: Some(trust.files.clone()),
+        }
+    }
+
+    fn password(trust: &Trust, password: &str) -> ConnectionConfig {
+        config(trust, SshAuth::Password, None, Some(password))
+    }
+
+    /// The dev SSH server's host key, as an unknown key error reports it, or
+    /// `None` when the server can't be reached (the test then skips).
+    async fn host_key(trust: &Trust) -> Option<UnknownHostKey> {
+        match PostgresDriver::test_connection(&password(trust, "waterfowl")).await {
+            Err(ConnectError::UnknownHostKey { unknown_host_key }) => Some(unknown_host_key),
+            Err(ConnectError::Message(m)) if m.contains("connect to the SSH server") => {
+                dev_database_unreachable(m);
+                None
+            }
+            other => panic!("expected an unknown host key, got {other:?}"),
+        }
+    }
+
+    /// A store that trusts the dev SSH server, as after the user accepted
+    /// its fingerprint.
+    async fn trusted() -> Option<Trust> {
+        let trust = untrusted();
+        let key = host_key(&trust).await?;
+        trust_host_key(&key.host, key.port, &key.key, &trust.files).unwrap();
+        Some(trust)
+    }
+
+    #[tokio::test]
+    async fn an_unknown_host_is_refused_until_trusted() {
+        let trust = untrusted();
+        let Some(key) = host_key(&trust).await else {
+            return;
+        };
+        assert_eq!((key.host.as_str(), key.port), ("localhost", 2222));
+        assert!(key.fingerprint.starts_with("SHA256:"), "{key:?}");
+        assert!(
+            !trust.files.app.exists(),
+            "nothing recorded before trusting"
+        );
+
+        trust_host_key(&key.host, key.port, &key.key, &trust.files).unwrap();
+        PostgresDriver::test_connection(&password(&trust, "waterfowl"))
+            .await
+            .expect("trusted now");
+    }
+
+    #[tokio::test]
+    async fn queries_run_through_the_tunnel_until_it_closes() {
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        let driver = PostgresDriver::connect(&password(&trust, "waterfowl"))
+            .await
+            .expect("connect through the tunnel");
+        let port = driver.tunnel.as_ref().expect("a tunnel").local_port();
+
+        let schemas = driver.get_schemas().await.expect("query over the pool");
+        assert!(schemas.iter().any(|s| s == "public"));
+        let session = driver.open_session();
+        let (result, _) = session
+            .execute_query("SELECT 1 AS one")
+            .await
+            .expect("query in an editor session");
+        assert_eq!(result.rows.len(), 1);
+
+        session.close().await;
+        driver.close().await;
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "the tunnel's port should be closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn logs_in_with_key_files() {
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        for (key, passphrase) in [
+            ("id_ed25519", None),
+            ("id_rsa", None),
+            ("id_ed25519_passphrase", Some("waterfowl")),
+        ] {
+            PostgresDriver::test_connection(&config(&trust, SshAuth::Key, Some(key), passphrase))
+                .await
+                .unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+
+        let err = PostgresDriver::test_connection(&config(
+            &trust,
+            SshAuth::Key,
+            Some("id_ed25519_passphrase"),
+            None,
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("protected by a passphrase"), "{err}");
+    }
+
+    /// Needs an agent holding `dev/ssh/id_ed25519` at `SSH_AUTH_SOCK`, which
+    /// CI starts. `WATERFOWL_SSH_AGENT_TEST` says it's there.
+    #[tokio::test]
+    async fn logs_in_with_the_agent() {
+        if std::env::var_os("WATERFOWL_SSH_AGENT_TEST").is_none() {
+            eprintln!("skipping: WATERFOWL_SSH_AGENT_TEST isn't set");
+            return;
+        }
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        PostgresDriver::test_connection(&config(&trust, SshAuth::Agent, None, None))
+            .await
+            .expect("log in with the agent's key");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_is_reported_as_such() {
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        let err = PostgresDriver::test_connection(&password(&trust, "wrong"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refused the password for waterfowl"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_changed_host_key_is_refused() {
+        let trust = untrusted();
+        let Some(key) = host_key(&trust).await else {
+            return;
+        };
+        // Some other key of the same type, recorded for the server.
+        let algorithm = key.key.split(' ').next().unwrap();
+        let other = ["id_ed25519", "id_rsa"]
+            .into_iter()
+            .map(|file| {
+                russh::keys::load_secret_key(dev_ssh_file(file), None)
+                    .unwrap()
+                    .public_key()
+                    .to_openssh()
+                    .unwrap()
+            })
+            .find(|k| k.starts_with(algorithm))
+            .unwrap_or_else(|| panic!("no dev key of type {algorithm}"));
+        trust_host_key(&key.host, key.port, &other, &trust.files).unwrap();
+
+        let err = PostgresDriver::test_connection(&password(&trust, "waterfowl"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("presented a different host key"), "{err}");
+        assert!(err.contains("line 1 of"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_database_the_ssh_server_cant_reach_is_explained() {
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        let config = ConnectionConfig {
+            port: "1".into(),
+            ..password(&trust, "waterfowl")
+        };
+        let err = PostgresDriver::test_connection(&config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("couldn't reach the database at host.docker.internal:1"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_unix_socket_cant_be_tunneled() {
+        let trust = untrusted();
+        let config = ConnectionConfig {
+            host: "/var/run/postgresql".into(),
+            ..password(&trust, "waterfowl")
+        };
+        let err = PostgresDriver::test_connection(&config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Unix socket"), "{err}");
     }
 }

@@ -5,6 +5,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useDeferredValue,
 } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -14,23 +15,33 @@ import {
   ArrowDown,
   Check,
   Minus,
+  ArrowUpRight,
 } from "lucide-react";
 import {
-  useReactTable,
-  getCoreRowModel,
-  getSortedRowModel,
+  useTable,
+  tableFeatures,
+  columnOrderingFeature,
+  columnPinningFeature,
+  columnVisibilityFeature,
+  rowSortingFeature,
+  createSortedRowModel,
+  sortFn_alphanumeric,
+  sortFn_basic,
+  sortFn_datetime,
+  sortFn_text,
   flexRender,
   type ColumnDef,
   type SortingState,
   type ColumnSizingState,
-  type VisibilityState,
-  type ColumnPinningState,
+  type ColumnPinningState as TablePinningState,
+  type Updater,
 } from "@tanstack/react-table";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import styles from "./DataTable.module.css";
 import { TableRow } from "./TableRow";
 import { useToast } from "@context/ToastContext";
 import {
+  cellEditText,
   formatAsSqlLiteral,
   formatValue,
   inferType,
@@ -40,6 +51,7 @@ import { SelectionSidebarPanel } from "./SelectionSidebar";
 import { PaginationControls } from "./Pagination";
 import { CellSidebarPanel } from "./CellSidebarPanel";
 import { ContextMenu } from "./ContextMenu";
+import { GridSearch, findMatches, isFindShortcut } from "./GridSearch";
 import {
   FilterCell,
   FilterBar,
@@ -59,6 +71,35 @@ import {
   type ExportDialogSource,
 } from "@components/export/ExportDialog";
 import { Download, RefreshCw, RotateCcw } from "lucide-react";
+
+// TanStack Table features the grid uses. Column sizing and resizing are
+// deliberately absent: widths live in our own state and CSS variables (see the
+// resize handler), so TanStack never needs to know about them.
+//
+// `sortFns` holds every function the 'auto' sort can pick from a column's
+// values; v9 only resolves registered names.
+const tableFeatureSet = tableFeatures({
+  columnOrderingFeature,
+  columnPinningFeature,
+  columnVisibilityFeature,
+  rowSortingFeature,
+  sortedRowModel: createSortedRowModel(),
+  sortFns: {
+    alphanumeric: sortFn_alphanumeric,
+    basic: sortFn_basic,
+    datetime: sortFn_datetime,
+    text: sortFn_text,
+  },
+});
+
+type GridRow = Record<string, any>;
+
+/** Apply a TanStack updater (value or function) to the previous value. */
+function applyUpdater<T>(updater: Updater<T>, prev: T): T {
+  return typeof updater === "function"
+    ? (updater as (old: T) => T)(prev)
+    : updater;
+}
 
 export interface PaginationState {
   page: number;
@@ -84,15 +125,26 @@ export interface CellActions {
   ) => Promise<void>;
 }
 
+/** Where a single-column foreign key points. */
+export interface ColumnReference {
+  schema: string;
+  table: string;
+  column: string;
+}
+
 export interface ColumnInfo {
   name: string;
   pg_type: string;
   ordinal_position?: number;
+  /** Set when the column is the whole of a foreign key. */
+  references?: ColumnReference;
 }
 
 export interface FilterActions {
   onFiltersChange: (filters: ColumnFilter[]) => void;
   enumValues?: Record<string, string[]>;
+  /** Filters already applied when the table mounts; shown as active. */
+  initialFilters?: ColumnFilter[];
 }
 
 interface DataTableProps {
@@ -131,6 +183,11 @@ interface DataTableProps {
   };
   /** When provided, a refresh button is shown in the footer. */
   onRefresh?: () => void;
+  /**
+   * Open the row a foreign-key value points at. When provided, cells of
+   * columns with `references` get a jump button and a context-menu entry.
+   */
+  onFollowReference?: (reference: ColumnReference, value: unknown) => void;
 }
 
 export function DataTable({
@@ -150,6 +207,7 @@ export function DataTable({
   columnVisibilityKey,
   exportConfig,
   onRefresh,
+  onFollowReference,
 }: DataTableProps) {
   const toastContext = useToast();
   const [sorting, setSorting] = useState<SortingState>([]);
@@ -169,7 +227,11 @@ export function DataTable({
     columnId: string;
     value: string;
   } | null>(null);
-  const [filtersVisible, setFiltersVisible] = useState(false);
+  // Open the filter row when the table starts filtered, so the filter that
+  // brought the user here is visible and easy to clear.
+  const [filtersVisible, setFiltersVisible] = useState(
+    () => (filterActions?.initialFilters?.length ?? 0) > 0,
+  );
   const [columnVisibility, setColumnVisibility] =
     useColumnVisibility(columnVisibilityKey);
   const [columnPinning, setColumnPinning] =
@@ -181,6 +243,11 @@ export function DataTable({
   const [exportMode, setExportMode] = useState<"full" | "selection" | null>(
     null,
   );
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  // Bumped on every Ctrl+F so an open search bar refocuses its input.
+  const [searchFocusToken, setSearchFocusToken] = useState(0);
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
   const {
@@ -193,7 +260,14 @@ export function DataTable({
   } = useColumnFilters({
     onFiltersChange: filterActions?.onFiltersChange ?? (() => {}),
     debounceMs: 300,
+    initialFilters: filterActions?.initialFilters,
   });
+
+  // Read through a ref so the column definitions don't rebuild when the
+  // parent passes a new callback.
+  const followReferenceRef = useRef(onFollowReference);
+  followReferenceRef.current = onFollowReference;
+  const canFollowReferences = onFollowReference !== undefined;
 
   useEffect(() => {
     setSelectedIndices(new Set());
@@ -326,22 +400,42 @@ export function DataTable({
   }, [columnInfo]);
 
   // Generate columns dynamically - use columnInfo order if available (pre-sorted by ordinal_position)
-  const columns = useMemo<ColumnDef<Record<string, any>>[]>(() => {
+  const columns = useMemo<ColumnDef<typeof tableFeatureSet, GridRow>[]>(() => {
     // Prefer columnInfo if available
     if (columnInfo && columnInfo.length > 0) {
-      const keys = columnInfo.map((col) => col.name);
-      return keys.map((key) => {
+      return columnInfo.map((col) => {
+        const key = col.name;
         const type = columnTypeMap[key];
+        const reference = canFollowReferences ? col.references : undefined;
         return {
           accessorKey: key,
           header: key,
           cell: ({ getValue }) => {
             const value = getValue();
-            return formatValue(value);
+            const text = formatValue(value);
+            if (!reference || value === null || value === undefined) {
+              return text;
+            }
+            const target = `${reference.table}.${reference.column} = ${text}`;
+            return (
+              <span className={styles.fkCell}>
+                <span className={styles.fkValue}>{text}</span>
+                <button
+                  type="button"
+                  className={styles.fkLink}
+                  title={`Open ${target}`}
+                  aria-label={`Open ${target}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    followReferenceRef.current?.(reference, value);
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <ArrowUpRight size={12} />
+                </button>
+              </span>
+            );
           },
-          size: 150, // Default column width
-          minSize: 50,
-          maxSize: 500,
           meta: { type: type || "unknown" }, // Pass original PG type down
         };
       });
@@ -360,13 +454,10 @@ export function DataTable({
           const value = getValue();
           return formatValue(value);
         },
-        size: 150, // Default column width
-        minSize: 50,
-        maxSize: 500,
         meta: { type }, // Store inferred type in meta
       };
     });
-  }, [data, columnInfo, columnTypeMap]);
+  }, [data, columnInfo, columnTypeMap, canFollowReferences]);
 
   // All column ids in their declaration order. Used by the visibility menu.
   const allColumnIds = useMemo(
@@ -399,50 +490,45 @@ export function DataTable({
     return [...left, ...center, ...right];
   }, [orderedColumnIds, columnVisibility, columnPinning]);
 
+  // TanStack v9 names pinned regions logically (start/end); our persisted
+  // state keeps left/right, so translate at the boundary. Memoized so the
+  // table sees a stable object between renders.
+  const tablePinning = useMemo<TablePinningState>(
+    () => ({ start: columnPinning.left, end: columnPinning.right }),
+    [columnPinning],
+  );
+
   // Live column-resize is handled by us via CSS variables (see resize handler
-  // below). TanStack's built-in resize is disabled because it routes every
-  // mousemove through React state, which re-renders all visible rows.
-  const table = useReactTable({
+  // below), so TanStack's sizing/resizing features are not registered: its
+  // resize routes every mousemove through React state, which re-renders all
+  // visible rows.
+  const table = useTable({
+    features: tableFeatureSet,
     data,
     columns,
     state: {
       sorting,
-      columnSizing,
-      columnVisibility: columnVisibility as VisibilityState,
-      columnPinning: columnPinning as ColumnPinningState,
+      columnVisibility,
+      columnPinning: tablePinning,
       columnOrder,
     },
     onSortingChange: setSorting,
     onColumnOrderChange: (updater) => {
-      setColumnOrder((prev) =>
-        typeof updater === "function" ? updater(prev) : updater,
-      );
+      setColumnOrder((prev) => applyUpdater(updater, prev));
     },
-    onColumnSizingChange: setColumnSizing,
     onColumnVisibilityChange: (updater) => {
-      setColumnVisibility((prev) =>
-        typeof updater === "function"
-          ? (updater as (old: VisibilityState) => VisibilityState)(
-              prev as VisibilityState,
-            )
-          : updater,
-      );
+      setColumnVisibility((prev) => applyUpdater(updater, prev));
     },
     onColumnPinningChange: (updater) => {
       setColumnPinning((prev) => {
-        const next =
-          typeof updater === "function"
-            ? (updater as (old: ColumnPinningState) => ColumnPinningState)(
-                prev as ColumnPinningState,
-              )
-            : updater;
-        return { left: next.left ?? [], right: next.right ?? [] };
+        const next = applyUpdater(updater, {
+          start: prev.left,
+          end: prev.right,
+        });
+        return { left: next.start ?? [], right: next.end ?? [] };
       });
     },
     enableColumnPinning: true,
-    enableColumnResizing: false,
-    getCoreRowModel: getCoreRowModel(),
-    getSortedRowModel: getSortedRowModel(),
   });
 
   const { rows } = table.getRowModel();
@@ -584,6 +670,94 @@ export function DataTable({
     overscan: 10,
   });
 
+  // --- Find in results ------------------------------------------------------
+  // Searches the current page as displayed: sorted row order, visible columns
+  // in render order. Deferred so typing stays responsive on large pages.
+  const deferredQuery = useDeferredValue(searchOpen ? searchQuery : "");
+  const rowData = useMemo(() => rows.map((row) => row.original), [rows]);
+  const matches = useMemo(
+    () => findMatches(rowData, columnIds, deferredQuery),
+    [rowData, columnIds, deferredQuery],
+  );
+  const activeIndex = Math.min(
+    activeMatchIndex,
+    Math.max(matches.length - 1, 0),
+  );
+  const activeMatch = matches[activeIndex] ?? null;
+  // Per-row sets, so each TableRow gets a stable prop and stays memoized.
+  const matchesByRow = useMemo(() => {
+    const byRow = new Map<number, Set<string>>();
+    for (const { rowIndex, columnId } of matches) {
+      let set = byRow.get(rowIndex);
+      if (!set) byRow.set(rowIndex, (set = new Set()));
+      set.add(columnId);
+    }
+    return byRow;
+  }, [matches]);
+
+  const openSearch = useCallback(() => {
+    setSearchOpen(true);
+    setSearchFocusToken((t) => t + 1);
+  }, []);
+
+  // Closing leaves the current match selected, so arrow keys carry on from it.
+  const closeSearch = useCallback(() => {
+    if (activeMatch) setSelectedCell(activeMatch);
+    setSearchOpen(false);
+    tableContainerRef.current?.focus();
+  }, [activeMatch]);
+
+  const handleSearchQueryChange = useCallback((query: string) => {
+    setSearchQuery(query);
+    setActiveMatchIndex(0);
+  }, []);
+
+  const goToNextMatch = useCallback(() => {
+    if (matches.length === 0) return;
+    setActiveMatchIndex((activeIndex + 1) % matches.length);
+  }, [activeIndex, matches.length]);
+
+  const goToPreviousMatch = useCallback(() => {
+    if (matches.length === 0) return;
+    setActiveMatchIndex((activeIndex - 1 + matches.length) % matches.length);
+  }, [activeIndex, matches.length]);
+
+  // Ctrl+F (Cmd+F) anywhere in the grid opens the search bar. Bound here, not
+  // on the window, so the SQL editor keeps Ctrl+F for its own search.
+  const handleMainAreaKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (!isFindShortcut(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      openSearch();
+    },
+    [openSearch],
+  );
+
+  // Bring the current match into view: the virtualizer renders its row, then
+  // the cell is scrolled to horizontally.
+  const activeMatchRow = activeMatch?.rowIndex;
+  const activeMatchColumn = activeMatch?.columnId;
+  useEffect(() => {
+    if (activeMatchRow === undefined || activeMatchColumn === undefined) return;
+    rowVirtualizer.scrollToIndex(activeMatchRow);
+    const timer = setTimeout(() => {
+      // Compared through the dataset, not a selector: column names can hold
+      // any character.
+      const cells =
+        tableContainerRef.current?.querySelectorAll<HTMLElement>(
+          `[data-cell-row="${activeMatchRow}"]`,
+        ) ?? [];
+      for (const cell of cells) {
+        if (cell.dataset.cellCol === activeMatchColumn) {
+          cell.scrollIntoView({ block: "nearest", inline: "nearest" });
+          break;
+        }
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [activeMatchRow, activeMatchColumn, rowVirtualizer]);
+
   const selectedCellInfo = useMemo(() => {
     if (!selectedCell) return null;
     const row = rows[selectedCell.rowIndex];
@@ -615,10 +789,10 @@ export function DataTable({
       setEditingCell({
         rowIndex,
         columnId,
-        value: value === null || value === undefined ? "" : String(value),
+        value: cellEditText(value, columnTypeMap[columnId]),
       });
     },
-    [cellActions, rows],
+    [cellActions, rows, columnTypeMap],
   );
 
   const handleEditChange = useCallback((value: string) => {
@@ -631,8 +805,11 @@ export function DataTable({
     if (!cell || !cellActions?.onCellUpdate) return;
     const row = rows[cell.rowIndex];
     if (!row) return;
-    const originalFormatted = formatValue(row.original[cell.columnId]);
-    if (cell.value === originalFormatted) return;
+    const original = cellEditText(
+      row.original[cell.columnId],
+      columnTypeMap[cell.columnId],
+    );
+    if (cell.value === original) return;
     try {
       await cellActions.onCellUpdate(row.original, cell.columnId, cell.value);
       toastContext.success("Cell updated successfully");
@@ -640,7 +817,7 @@ export function DataTable({
       toastContext.error("Failed to update cell");
       // Parent handles additional error display
     }
-  }, [editingCell, cellActions, rows, toastContext]);
+  }, [editingCell, cellActions, rows, columnTypeMap, toastContext]);
 
   const handleEditCancel = useCallback(() => {
     setEditingCell(null);
@@ -834,7 +1011,19 @@ export function DataTable({
 
   return (
     <div className={styles.container}>
-      <div className={styles.mainArea}>
+      <div className={styles.mainArea} onKeyDown={handleMainAreaKeyDown}>
+        {searchOpen && (
+          <GridSearch
+            query={searchQuery}
+            onQueryChange={handleSearchQueryChange}
+            matchCount={matches.length}
+            activeIndex={activeIndex}
+            onNext={goToNextMatch}
+            onPrevious={goToPreviousMatch}
+            onClose={closeSearch}
+            focusToken={searchFocusToken}
+          />
+        )}
         <div
           className={styles.wrapper}
           ref={tableContainerRef}
@@ -870,8 +1059,7 @@ export function DataTable({
                   {headerGroup.headers.map((header, headerIdx) => {
                     const sortDirection = header.column.getIsSorted();
                     const columnMeta = header.column.columnDef.meta as
-                      | { type: string }
-                      | undefined;
+                      { type: string } | undefined;
                     const isNumericType = isNumericColumn(columnMeta?.type);
                     const colId = header.column.id;
 
@@ -926,8 +1114,7 @@ export function DataTable({
                   <th className={filterStyles.filterRowPlaceholder} />
                   {table.getHeaderGroups()[0]?.headers.map((header) => {
                     const columnMeta = header.column.columnDef.meta as
-                      | { type: string }
-                      | undefined;
+                      { type: string } | undefined;
                     const pgType = columnMeta?.type ?? "unknown";
                     const colId = (
                       header.column.columnDef as { accessorKey: string }
@@ -995,6 +1182,12 @@ export function DataTable({
                       selectedCellColumnId={
                         selectedCell?.rowIndex === virtualRow.index
                           ? selectedCell.columnId
+                          : null
+                      }
+                      matchColumnIds={matchesByRow.get(virtualRow.index)}
+                      activeMatchColumnId={
+                        activeMatch?.rowIndex === virtualRow.index
+                          ? activeMatch.columnId
                           : null
                       }
                       onCellClick={handleCellClick}
@@ -1187,6 +1380,24 @@ export function DataTable({
                   }
                 : undefined
             }
+            followReference={(() => {
+              const reference = canFollowReferences
+                ? columnInfo?.find((c) => c.name === contextMenu.columnId)
+                    ?.references
+                : undefined;
+              const value =
+                rows[contextMenu.rowIndex]?.original[contextMenu.columnId];
+              if (!reference || value === null || value === undefined) {
+                return undefined;
+              }
+              return {
+                label: `Open ${reference.table}`,
+                onSelect: () => {
+                  closeContextMenu();
+                  followReferenceRef.current?.(reference, value);
+                },
+              };
+            })()}
             onClose={closeContextMenu}
           />,
           document.body,

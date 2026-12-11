@@ -12,6 +12,8 @@
   flex-direction: column;
   flex: 1;
   min-width: 0;
+  /* Anchors the floating search bar. */
+  position: relative;
 }
 
 .wrapper {
@@ -194,6 +196,49 @@
   color: var(--color-accent-primary);
 }
 
+/* Foreign-key cells: the value, then a jump button shown on row hover or
+   when the cell is selected. */
+.fkCell {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.fkValue {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fkLink {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-tertiary);
+  cursor: pointer;
+  opacity: 0;
+}
+
+.table tbody tr:hover .fkLink,
+.cellSelected .fkLink,
+.fkLink:focus-visible {
+  opacity: 1;
+}
+
+.fkLink:hover {
+  background: var(--color-base-300);
+  color: var(--color-accent-primary);
+}
+
 /* Cell type styling */
 .cellNull {
   color: var(--color-text-tertiary);
@@ -238,6 +283,25 @@
   background: color-mix(
     in srgb,
     var(--color-accent-primary) 8%,
+    var(--color-base-50)
+  ) !important;
+}
+
+/* Find-in-results matches. Opaque mixes so pinned cells stay opaque. After
+   .cellSelected so the current match shows when it is also the selected cell. */
+.cellMatch {
+  background: color-mix(
+    in srgb,
+    var(--color-accent-tertiary) 18%,
+    var(--color-base-50)
+  ) !important;
+}
+
+.cellMatchActive {
+  box-shadow: inset 0 0 0 2px var(--color-accent-tertiary) !important;
+  background: color-mix(
+    in srgb,
+    var(--color-accent-tertiary) 35%,
     var(--color-base-50)
   ) !important;
 }

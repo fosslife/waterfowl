@@ -20,7 +20,6 @@ export interface Connection {
   host: string;
   port: string;
   user: string;
-  password?: string | null;
   database: string;
   driver: string;
   default_schema: string;
@@ -36,7 +35,6 @@ function toConnection(stored: StoredConnection): Connection {
     host: stored.host,
     port: stored.port,
     user: stored.username,
-    password: stored.password,
     database: stored.database_name,
     driver: stored.driver,
     default_schema: stored.default_schema,

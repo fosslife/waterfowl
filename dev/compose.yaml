@@ -4,7 +4,7 @@
 # compose`. The file is plain Compose spec — `docker compose` works the same
 # way on machines that have it.
 #
-#   podman compose -f dev/compose.yaml up -d
+#   podman compose -f dev/compose.yaml up -d      # Postgres, and an SSH server
 #   pnpm seed                                     # populates waterfowl_test
 #   podman compose -f dev/compose.yaml down -v    # stop and drop the data
 #
@@ -36,6 +36,40 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # An SSH server to tunnel to the database through, for the SSH tunnel
+  # tests and for trying tunnels in the app:
+  #
+  #   SSH server   localhost, port 2222, user waterfowl, password waterfowl
+  #                (or a key from dev/ssh, see its README)
+  #   Database     host.docker.internal, port 5432, as the SSH server sees it
+  #
+  # The database is reached through the host's published port rather than the
+  # compose network, so the same setup works against CI's Postgres service.
+  ssh:
+    build:
+      context: ./ssh
+      dockerfile_inline: |
+        FROM docker.io/library/alpine:3.22
+        RUN apk add --no-cache openssh-server \
+         && ssh-keygen -A \
+         && adduser -D -s /bin/sh waterfowl \
+         && echo 'waterfowl:waterfowl' | chpasswd \
+         && install -d -m 700 -o waterfowl -g waterfowl /home/waterfowl/.ssh
+        COPY --chown=waterfowl:waterfowl --chmod=600 authorized_keys /home/waterfowl/.ssh/authorized_keys
+        CMD ["/usr/sbin/sshd", "-D", "-e", "-p", "2222", \
+             "-o", "PasswordAuthentication=yes", \
+             "-o", "AllowTcpForwarding=yes"]
+    container_name: waterfowl-ssh
+    ports:
+      - "2222:2222"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 2222"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
 
 volumes:
   waterfowl-pgdata:

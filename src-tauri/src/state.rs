@@ -56,6 +56,18 @@ impl AppState {
         self.cancellations.lock().unwrap().remove(export_id);
     }
 
+    /// Every session belonging to a connection, keyed by session id, cloned
+    /// out so the caller can await on them outside the lock.
+    pub fn sessions_for(&self, connection_id: &str) -> Vec<(String, DriverSession)> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, entry)| entry.connection_id == connection_id)
+            .map(|(id, entry)| (id.clone(), entry.session.clone()))
+            .collect()
+    }
+
     /// Remove every session belonging to a connection, returning them so the
     /// caller can close them outside the lock.
     pub fn take_sessions_for(&self, connection_id: &str) -> Vec<DriverSession> {

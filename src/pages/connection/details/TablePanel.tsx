@@ -6,18 +6,17 @@ import {
   SelectionActions,
   CellActions,
   FilterActions,
+  ColumnInfo,
+  ColumnReference,
 } from "@components/ui/data-table/DataTable";
 import type { ColumnFilter } from "@components/ui/data-table/ColumnFilter/types";
 import { getFilterCategory } from "@components/ui/data-table/ColumnFilter/types";
 import { ConfirmDialog } from "@components/ui/dialog/ConfirmDialog";
 import { useToast } from "@context/ToastContext";
-import { TableTab } from "@context/TabContext";
+import { TableTab, useTabs } from "@context/TabContext";
 import { formatAsSqlLiteral } from "@utils/sql";
 
-export interface ColumnInfo {
-  name: string;
-  pg_type: string;
-}
+export type { ColumnInfo };
 
 export interface PaginatedTableData {
   rows: Record<string, any>[];
@@ -54,10 +53,20 @@ const DEFAULT_PAGE_SIZE = 100;
 interface TablePanelProps {
   connectionId: string;
   tab: TableTab;
+  /**
+   * The connection refuses writes, so offer no editing or deleting: the
+   * server would only reject them.
+   */
+  readOnly?: boolean;
 }
 
-export function TablePanel({ connectionId, tab }: TablePanelProps) {
+export function TablePanel({
+  connectionId,
+  tab,
+  readOnly = false,
+}: TablePanelProps) {
   const toast = useToast();
+  const { openTab } = useTabs();
   const [tableData, setTableData] = useState<any[]>([]);
   const [columnInfo, setColumnInfo] = useState<ColumnInfo[]>([]);
   const [primaryKeyColumns, setPrimaryKeyColumns] = useState<string[]>([]);
@@ -75,8 +84,10 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
     number | undefined
   >(undefined);
 
-  // Filter state
-  const [activeFilters, setActiveFilters] = useState<ColumnFilter[]>([]);
+  // Filter state. A tab opened by following a foreign key starts filtered.
+  const [activeFilters, setActiveFilters] = useState<ColumnFilter[]>(
+    () => tab.initialFilters ?? [],
+  );
   const [enumValuesMap, setEnumValuesMap] = useState<Record<string, string[]>>(
     {},
   );
@@ -135,31 +146,22 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
       try {
         const useFiltered = filters.length > 0;
 
-        const [result, structure] = await Promise.all([
-          useFiltered
-            ? invoke<PaginatedTableData>("get_filtered_table_data", {
-                id: connectionId,
-                table: tableName,
-                schema: schema,
-                limit: pageSize,
-                offset: page * pageSize,
-                filters: filters,
-              })
-            : invoke<PaginatedTableData>("get_table_data", {
-                id: connectionId,
-                table: tableName,
-                schema: schema,
-                limit: pageSize,
-                offset: page * pageSize,
-              }),
-          page === 0 && filters.length === 0
-            ? invoke<TableStructure>("get_table_structure", {
-                id: connectionId,
-                table: tableName,
-                schema: schema,
-              })
-            : null,
-        ]);
+        const result = await (useFiltered
+          ? invoke<PaginatedTableData>("get_filtered_table_data", {
+              id: connectionId,
+              table: tableName,
+              schema: schema,
+              limit: pageSize,
+              offset: page * pageSize,
+              filters: filters,
+            })
+          : invoke<PaginatedTableData>("get_table_data", {
+              id: connectionId,
+              table: tableName,
+              schema: schema,
+              limit: pageSize,
+              offset: page * pageSize,
+            }));
 
         // Discard results from stale requests
         if (fetchId !== fetchIdRef.current) return;
@@ -174,13 +176,6 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
         }));
         if (!useFiltered) {
           setUnfilteredTotalCount(result.total_count);
-        }
-        if (structure) {
-          setPrimaryKeyColumns(
-            structure.columns
-              .filter((c) => c.is_primary_key)
-              .map((c) => c.name),
-          );
         }
       } catch (e: any) {
         // Discard errors from stale requests
@@ -197,8 +192,36 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
   );
 
   useEffect(() => {
-    fetchTableData(tab.tableName, tab.schema, 0, pagination.pageSize);
+    fetchTableData(
+      tab.tableName,
+      tab.schema,
+      0,
+      pagination.pageSize,
+      tab.initialFilters ?? [],
+    );
   }, [connectionId, tab.tableName, tab.schema, fetchTableData]);
+
+  // Primary keys drive cell editing. Loaded once per table rather than with
+  // the first unfiltered page: a tab that opens already filtered (following a
+  // foreign key) never fetches an unfiltered first page.
+  const fetchPrimaryKeys = useCallback(async () => {
+    try {
+      const structure = await invoke<TableStructure>("get_table_structure", {
+        id: connectionId,
+        table: tab.tableName,
+        schema: tab.schema,
+      });
+      setPrimaryKeyColumns(
+        structure.columns.filter((c) => c.is_primary_key).map((c) => c.name),
+      );
+    } catch (e) {
+      console.error("Failed to load table structure:", e);
+    }
+  }, [connectionId, tab.tableName, tab.schema]);
+
+  useEffect(() => {
+    fetchPrimaryKeys();
+  }, [fetchPrimaryKeys]);
 
   // Fetch enum values when columnInfo changes
   useEffect(() => {
@@ -208,6 +231,7 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
   }, [columnInfo, fetchEnumValues]);
 
   const handleRefresh = useCallback(() => {
+    fetchPrimaryKeys();
     fetchTableData(
       tab.tableName,
       tab.schema,
@@ -215,7 +239,14 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
       pagination.pageSize,
       activeFilters,
     );
-  }, [tab, pagination.page, pagination.pageSize, activeFilters, fetchTableData]);
+  }, [
+    tab,
+    pagination.page,
+    pagination.pageSize,
+    activeFilters,
+    fetchTableData,
+    fetchPrimaryKeys,
+  ]);
 
   const handlePageChange = useCallback(
     (newPage: number) => {
@@ -256,8 +287,29 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
     () => ({
       onFiltersChange: handleFiltersChange,
       enumValues: enumValuesMap,
+      initialFilters: tab.initialFilters,
     }),
-    [handleFiltersChange, enumValuesMap],
+    [handleFiltersChange, enumValuesMap, tab.initialFilters],
+  );
+
+  // Open the referenced table in a new tab, filtered to the row this value
+  // points at. `equals` casts the value to the column's type, so the lookup
+  // uses the referenced column's index.
+  const handleFollowReference = useCallback(
+    (reference: ColumnReference, value: unknown) => {
+      const text =
+        typeof value === "object" ? JSON.stringify(value) : String(value);
+      openTab({
+        type: "table",
+        title: `${reference.table} · ${reference.column} = ${text}`,
+        schema: reference.schema,
+        tableName: reference.table,
+        initialFilters: [
+          { column: reference.column, operator: "equals", value: text },
+        ],
+      });
+    },
+    [openTab],
   );
 
   const handleCopyRows = useCallback(
@@ -308,7 +360,7 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
 
   const selectionActions: SelectionActions = {
     onCopyRows: handleCopyRows,
-    onDeleteRows: handleDeleteRowsRequest,
+    onDeleteRows: readOnly ? undefined : handleDeleteRowsRequest,
   };
 
   const handleCellUpdate = useCallback(
@@ -370,7 +422,7 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
   );
 
   const cellActions: CellActions = {
-    onCellUpdate: handleCellUpdate,
+    onCellUpdate: readOnly ? undefined : handleCellUpdate,
   };
 
   return (
@@ -389,6 +441,7 @@ export function TablePanel({ connectionId, tab }: TablePanelProps) {
         tableName={tab.tableName}
         schemaName={tab.schema}
         filterActions={filterActions}
+        onFollowReference={handleFollowReference}
         columnVisibilityKey={`${connectionId}:${tab.schema}:${tab.tableName}`}
         exportConfig={{
           source: {
