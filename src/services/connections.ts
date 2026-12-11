@@ -14,10 +14,25 @@ import { deleteSavedPassword, savePassword } from "./secrets";
 export type SslMode =
   "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
 
+/** How to log in to the SSH server a connection tunnels through. */
+export type SshAuth = "password" | "key" | "agent";
+
+/** The SSH tunnel columns, kept in both a stored row and an input. */
+export interface SshSettings {
+  /** Reach the database through an SSH server. */
+  ssh_enabled: boolean;
+  ssh_host: string;
+  ssh_port: string;
+  ssh_user: string;
+  ssh_auth: SshAuth;
+  /** The private key file, for `ssh_auth: "key"`. */
+  ssh_key_path: string | null;
+}
+
 /**
  * Connection configuration stored in the database.
  */
-export interface StoredConnection {
+export interface StoredConnection extends SshSettings {
   id: string;
   name: string;
   host: string;
@@ -47,7 +62,7 @@ export interface StoredConnection {
 /**
  * Connection data for creating/updating (without timestamps).
  */
-export interface ConnectionInput {
+export interface ConnectionInput extends SshSettings {
   id?: string;
   name: string;
   host: string;
@@ -61,17 +76,35 @@ export interface ConnectionInput {
   ssl_mode: SslMode;
   ssl_root_cert: string | null;
   read_only: boolean;
+  /**
+   * The SSH password or key passphrase, saved to the keychain; blank or
+   * `null` removes a saved one, as does turning the tunnel off or using the
+   * agent.
+   */
+  ssh_secret?: string | null;
 }
 
 /**
- * A row as SQLite returns it: `read_only` is the integer 0 or 1.
+ * A row as SQLite returns it: the booleans are the integers 0 or 1.
  */
-type ConnectionRow = Omit<StoredConnection, "read_only"> & {
+type ConnectionRow = Omit<StoredConnection, "read_only" | "ssh_enabled"> & {
   read_only: number;
+  ssh_enabled: number;
 };
 
 function fromRow(row: ConnectionRow): StoredConnection {
-  return { ...row, read_only: row.read_only === 1 };
+  return {
+    ...row,
+    read_only: row.read_only === 1,
+    ssh_enabled: row.ssh_enabled === 1,
+  };
+}
+
+/** The SSH secret to keep: none when nothing would use it. */
+function sshSecretToSave(input: ConnectionInput): string | null {
+  return input.ssh_enabled && input.ssh_auth !== "agent"
+    ? (input.ssh_secret ?? null)
+    : null;
 }
 
 /**
@@ -95,6 +128,7 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
   const now = new Date().toISOString();
 
   await savePassword(id, input.password ?? null);
+  await savePassword(id, sshSecretToSave(input), "ssh");
 
   // Check if exists for update vs insert
   const existing = await db.select<{ id: string }[]>(
@@ -108,7 +142,9 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
       `UPDATE connections SET
         name = ?, host = ?, port = ?, username = ?, password = ?,
         database_name = ?, driver = ?, default_schema = ?, ssl_mode = ?,
-        ssl_root_cert = ?, read_only = ?, updated_at = ?
+        ssl_root_cert = ?, read_only = ?, ssh_enabled = ?, ssh_host = ?,
+        ssh_port = ?, ssh_user = ?, ssh_auth = ?, ssh_key_path = ?,
+        updated_at = ?
       WHERE id = ?`,
       [
         input.name,
@@ -122,6 +158,7 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
         input.ssl_mode,
         input.ssl_root_cert,
         input.read_only ? 1 : 0,
+        ...sshValues(input),
         now,
         id,
       ],
@@ -131,9 +168,10 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
     await db.execute(
       `INSERT INTO connections 
         (id, name, host, port, username, password, database_name, driver,
-         default_schema, ssl_mode, ssl_root_cert, read_only, created_at,
+         default_schema, ssl_mode, ssl_root_cert, read_only, ssh_enabled,
+         ssh_host, ssh_port, ssh_user, ssh_auth, ssh_key_path, created_at,
          updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         input.name,
@@ -147,6 +185,7 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
         input.ssl_mode,
         input.ssl_root_cert,
         input.read_only ? 1 : 0,
+        ...sshValues(input),
         now,
         now,
       ],
@@ -154,6 +193,18 @@ export async function saveConnection(input: ConnectionInput): Promise<string> {
   }
 
   return id;
+}
+
+/** The SSH columns' values, in the order the statements list them. */
+function sshValues(input: ConnectionInput) {
+  return [
+    input.ssh_enabled ? 1 : 0,
+    input.ssh_host,
+    input.ssh_port,
+    input.ssh_user,
+    input.ssh_auth,
+    input.ssh_key_path,
+  ];
 }
 
 /**
@@ -193,10 +244,12 @@ export async function getConnection(
 export async function deleteConnection(id: string): Promise<void> {
   const db = await getDatabase();
   await db.execute("DELETE FROM connections WHERE id = ?", [id]);
-  try {
-    await deleteSavedPassword(id);
-  } catch (e) {
-    console.error(`Couldn't remove the saved password of connection ${id}:`, e);
+  for (const kind of ["database", "ssh"] as const) {
+    try {
+      await deleteSavedPassword(id, kind);
+    } catch (e) {
+      console.error(`Couldn't remove the saved ${kind} password of ${id}:`, e);
+    }
   }
 }
 

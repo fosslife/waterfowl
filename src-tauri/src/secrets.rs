@@ -1,4 +1,5 @@
-//! Saved connection passwords.
+//! Saved connection passwords, and the SSH password or key passphrase of a
+//! connection that tunnels through SSH.
 //!
 //! They go in the operating system's credential store: Keychain on macOS,
 //! Credential Manager on Windows, and the Secret Service on Linux (GNOME
@@ -21,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use keyring_core::{CredentialStore, Entry, Error};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::types::ConnectionConfig;
 
@@ -40,6 +41,38 @@ const FILE_FALLBACK: bool = cfg!(all(
         target_os = "android"
     ))
 ));
+
+/// Which of a connection's secrets is meant. Each is filed under its own
+/// name, so a connection can have both.
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretKind {
+    /// The database password, filed under the connection's id, as it always
+    /// was.
+    #[default]
+    Database,
+    /// The SSH password, or the SSH key's passphrase.
+    Ssh,
+}
+
+/// The name a connection's secret is filed under.
+pub fn account(connection_id: &str, kind: SecretKind) -> String {
+    match kind {
+        SecretKind::Database => connection_id.to_string(),
+        SecretKind::Ssh => format!("{connection_id}:ssh"),
+    }
+}
+
+/// Whether connecting needs a saved secret looked up, so the keychain isn't
+/// opened (or a prompt shown) for nothing.
+pub fn needs_lookup(connection: &ConnectionConfig) -> bool {
+    connection.id.is_some()
+        && (connection.password.is_none()
+            || connection
+                .ssh
+                .as_ref()
+                .is_some_and(|ssh| ssh.secret.is_none() && ssh.auth.uses_secret()))
+}
 
 /// Where passwords are saved, for the connection form to explain.
 #[derive(Serialize, Debug, PartialEq)]
@@ -117,15 +150,21 @@ impl Secrets {
         self.file.delete(connection_id)
     }
 
-    /// Fill in a saved connection's password, unless the config already
-    /// carries one (a password typed into the form, or one not yet moved out
+    /// Fill in a saved connection's password and SSH secret, unless the
+    /// config already carries them (a password typed into the form, or one not yet moved out
     /// of SQLite).
-    pub fn fill_password(&self, connection: &mut ConnectionConfig) -> Result<(), String> {
-        if connection.password.is_some() {
+    pub fn fill_secrets(&self, connection: &mut ConnectionConfig) -> Result<(), String> {
+        let Some(id) = connection.id.clone() else {
             return Ok(());
+        };
+        if connection.password.is_none() {
+            connection.password = self.get(&id)?;
         }
-        if let Some(id) = &connection.id {
-            connection.password = self.get(id)?;
+        if let Some(ssh) = connection.ssh.as_mut()
+            && ssh.secret.is_none()
+            && ssh.auth.uses_secret()
+        {
+            ssh.secret = self.get(&account(&id, SecretKind::Ssh))?;
         }
         Ok(())
     }
@@ -412,6 +451,8 @@ mod tests {
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
             read_only: false,
+            ssh: None,
+            host_keys: None,
         }
     }
 
@@ -594,7 +635,7 @@ mod tests {
         s.set("c1", Some("s3cret")).unwrap();
 
         let mut conn = config(Some("c1"), None);
-        s.fill_password(&mut conn).unwrap();
+        s.fill_secrets(&mut conn).unwrap();
         assert_eq!(conn.password.as_deref(), Some("s3cret"));
     }
 
@@ -605,7 +646,7 @@ mod tests {
         s.set("c1", Some("saved")).unwrap();
 
         let mut conn = config(Some("c1"), Some("typed"));
-        s.fill_password(&mut conn).unwrap();
+        s.fill_secrets(&mut conn).unwrap();
         assert_eq!(conn.password.as_deref(), Some("typed"));
     }
 
@@ -614,11 +655,46 @@ mod tests {
         let dir = TempDir::new();
         let s = secrets(&dir, true);
         let mut unsaved = config(None, None);
-        s.fill_password(&mut unsaved).unwrap();
+        s.fill_secrets(&mut unsaved).unwrap();
         assert_eq!(unsaved.password, None);
 
         let mut no_password = config(Some("c1"), None);
-        s.fill_password(&mut no_password).unwrap();
+        s.fill_secrets(&mut no_password).unwrap();
         assert_eq!(no_password.password, None);
+    }
+
+    #[test]
+    fn fills_in_the_ssh_secret_filed_apart_from_the_password() {
+        use crate::types::{SshAuth, SshConfig};
+        let dir = TempDir::new();
+        let s = secrets(&dir, true);
+        s.set("c1", Some("db")).unwrap();
+        s.set(&account("c1", SecretKind::Ssh), Some("ssh")).unwrap();
+
+        let ssh = |auth| SshConfig {
+            host: "bastion".into(),
+            port: "22".into(),
+            user: "me".into(),
+            auth,
+            key_path: None,
+            secret: None,
+        };
+        let mut conn = ConnectionConfig {
+            ssh: Some(ssh(SshAuth::Password)),
+            ..config(Some("c1"), None)
+        };
+        assert!(needs_lookup(&conn));
+        s.fill_secrets(&mut conn).unwrap();
+        assert_eq!(conn.password.as_deref(), Some("db"));
+        assert_eq!(conn.ssh.unwrap().secret.as_deref(), Some("ssh"));
+
+        // The agent needs no secret, so none is looked up.
+        let mut conn = ConnectionConfig {
+            ssh: Some(ssh(SshAuth::Agent)),
+            ..config(Some("c1"), Some("typed"))
+        };
+        assert!(!needs_lookup(&conn));
+        s.fill_secrets(&mut conn).unwrap();
+        assert_eq!(conn.ssh.unwrap().secret, None);
     }
 }

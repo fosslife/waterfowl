@@ -38,6 +38,12 @@ const stored = (id: string, name: string): StoredConnection => ({
   ssl_mode: "prefer",
   ssl_root_cert: null,
   read_only: false,
+  ssh_enabled: false,
+  ssh_host: "",
+  ssh_port: "22",
+  ssh_user: "",
+  ssh_auth: "password",
+  ssh_key_path: null,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 });

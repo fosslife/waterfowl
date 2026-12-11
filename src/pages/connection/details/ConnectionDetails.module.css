@@ -164,6 +164,13 @@
   color: var(--color-text-primary);
 }
 
+.fingerprint {
+  font-family: var(--font-mono);
+  color: var(--color-text-primary);
+  word-break: break-all;
+  user-select: all;
+}
+
 .readOnlyBadge {
   display: inline-flex;
   align-items: center;

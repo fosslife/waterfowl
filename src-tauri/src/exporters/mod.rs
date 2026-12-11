@@ -97,6 +97,8 @@ mod tests {
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
             read_only: false,
+            ssh: None,
+            host_keys: None,
         }
     }
 

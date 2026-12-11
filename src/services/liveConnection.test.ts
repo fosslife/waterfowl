@@ -169,3 +169,39 @@ describe("establishLive", () => {
     });
   });
 });
+
+describe("establishLive with an SSH tunnel", () => {
+  it("sends the tunnel, but no secret: the backend looks that up", async () => {
+    mockInvoke.mockResolvedValue(undefined);
+    const id = freshId();
+    const tunneled = {
+      ...config,
+      ssh_enabled: true,
+      ssh_host: "bastion",
+      ssh_port: "2222",
+      ssh_user: "me",
+      ssh_auth: "key",
+      ssh_key_path: "/keys/id",
+    } as StoredConnection;
+
+    await establishLive(id, tunneled);
+    expect(mockInvoke).toHaveBeenLastCalledWith("establish_connection", {
+      id,
+      connection: expect.objectContaining({
+        ssh: {
+          host: "bastion",
+          port: "2222",
+          user: "me",
+          auth: "key",
+          key_path: "/keys/id",
+        },
+      }),
+    });
+
+    await establishLive(id, { ...tunneled, ssh_enabled: false });
+    expect(mockInvoke).toHaveBeenLastCalledWith("establish_connection", {
+      id,
+      connection: expect.objectContaining({ ssh: null }),
+    });
+  });
+});

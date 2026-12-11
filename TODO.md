@@ -24,27 +24,24 @@ These need accounts, machines or decisions only the maintainer has.
    - A Secret Service that's locked, or where access is denied: saving
      fails with an error, and nothing is written to the file.
 
-2. **LICENSE file.** Pick a license. Without one, nobody may legally use or
-   contribute the code.
-
-3. **Code signing**: Apple Developer ID and notarization for macOS, a
+2. **Code signing**: Apple Developer ID and notarization for macOS, a
    certificate for Windows. Unsigned builds warn on install, and on macOS
    each update re-asks for keychain access.
 
+3. **Try SSH tunnels on Windows.** The agent login there (the OpenSSH agent
+   service, then Pageant) isn't even compiled until a release builds it.
+   Check a password, a key file and the agent against a real server.
+
 ## Ready to pick up
 
-4. **SSH tunnel** option for connections; many databases are only reachable
-   that way. Needs an SSH client in the backend, key and passphrase handling
-   (saved through `secrets.rs`, like passwords) and host key checking.
-
-5. **Browser test for `DataTable`'s row bound.** Mount it with 10k rows at
+4. **Browser test for `DataTable`'s row bound.** Mount it with 10k rows at
    each mount point (`TablePanel`, `ViewPanel`, `SqlEditorTab`) and assert a
    bounded number of `<tr>`. Whether rows are bounded depends on CSS layout
    (the parent must be a flex column), which jsdom doesn't compute, so this
    needs Vitest browser mode (`@vitest/browser` + Playwright Chromium, also
    in CI).
 
-6. **Nice to have:**
+5. **Nice to have:**
    - Footer aggregates (SUM/AVG/COUNT for numeric columns).
    - Locale-aware date formatting.
    - Marker for empty / whitespace-only strings (NULL already shows as "NULL").
@@ -57,12 +54,15 @@ These need accounts, machines or decisions only the maintainer has.
      the TLS mode and CA file. sqlx already takes both in the URL.
    - Show which saved connections are read-only in the connection lists
      (today only the open workspace's header shows it).
+   - SSH: jump hosts (`ProxyJump`), and reading `~/.ssh/config` for a host's
+     user, port and key. Unix-socket databases on the SSH server
+     (`direct-streamlocal`).
 
-7. **Paging SQL editor results past the row cap.** Large. `exec.rs` stops at
+6. **Paging SQL editor results past the row cap.** Large. `exec.rs` stops at
    `MAX_QUERY_ROWS` (10k) and sets `truncated`; real paging needs a
    server-side cursor held on the editor session.
 
-8. **"Apply migration through rust"**: probably moving the SQLite migrations
+7. **"Apply migration through rust"**: probably moving the SQLite migrations
    (`MIGRATIONS` in `src/services/database.ts`) to tauri-plugin-sql's Rust
    `Migration` list, so they run before the window loads. Confirm before
    starting.

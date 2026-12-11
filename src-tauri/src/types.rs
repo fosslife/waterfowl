@@ -27,6 +27,103 @@ pub struct ConnectionConfig {
     /// role without write privileges stops someone on purpose.
     #[serde(default)]
     pub read_only: bool,
+    /// Reach the database through this SSH server, as `ssh -L` would. The
+    /// host and port above are then the database as the SSH server sees it.
+    #[serde(default)]
+    pub ssh: Option<SshConfig>,
+    /// Where SSH host keys are trusted from. Set by the command from the
+    /// app's state, never by the frontend.
+    #[serde(skip)]
+    pub host_keys: Option<crate::ssh::HostKeyFiles>,
+}
+
+/// The SSH server a connection tunnels through.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct SshConfig {
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    #[serde(default)]
+    pub auth: SshAuth,
+    /// The private key file, for `SshAuth::Key`. A leading `~/` means the
+    /// home directory.
+    #[serde(default)]
+    pub key_path: Option<String>,
+    /// The password, or the key file's passphrase. A saved connection leaves
+    /// it out and the backend reads it from the keychain, like the database
+    /// password.
+    #[serde(default)]
+    pub secret: Option<String>,
+}
+
+/// How to log in to the SSH server.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SshAuth {
+    #[default]
+    Password,
+    /// A private key file, with its passphrase if it has one.
+    Key,
+    /// Whatever keys the running SSH agent holds.
+    Agent,
+}
+
+impl SshAuth {
+    /// Whether this method uses a secret, and so the keychain.
+    pub fn uses_secret(self) -> bool {
+        !matches!(self, SshAuth::Agent)
+    }
+}
+
+/// Why connecting failed. Almost always a message; an SSH server whose host
+/// key isn't trusted yet is told apart, so the frontend can show the key's
+/// fingerprint and offer to trust it.
+///
+/// Serialized untagged: a message is a plain string, as every connect error
+/// was before, and the other case is `{"unknown_host_key": {...}}`.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum ConnectError {
+    Message(String),
+    UnknownHostKey { unknown_host_key: UnknownHostKey },
+}
+
+/// An SSH server's host key that no known_hosts file vouches for.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+pub struct UnknownHostKey {
+    pub host: String,
+    pub port: u16,
+    /// As OpenSSH shows it: `SHA256:` and unpadded base64.
+    pub fingerprint: String,
+    /// The key in OpenSSH format, to send back when the user trusts it.
+    pub key: String,
+}
+
+impl From<String> for ConnectError {
+    fn from(message: String) -> Self {
+        ConnectError::Message(message)
+    }
+}
+
+impl From<&str> for ConnectError {
+    fn from(message: &str) -> Self {
+        ConnectError::Message(message.to_string())
+    }
+}
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnectError::Message(message) => f.write_str(message),
+            ConnectError::UnknownHostKey {
+                unknown_host_key: k,
+            } => write!(
+                f,
+                "The SSH server {}:{} isn't trusted yet. Its host key fingerprint is {}.",
+                k.host, k.port, k.fingerprint
+            ),
+        }
+    }
 }
 
 fn default_schema() -> String {
@@ -99,6 +196,17 @@ impl ConnectionConfig {
     /// offer it there, so sqlx would fail every mode from `require` up, where
     /// libpq simply connects.
     pub fn to_connection_url(&self) -> String {
+        self.url(None)
+    }
+
+    /// The URL for reaching this connection through an SSH tunnel listening
+    /// on `local_port`. TCP goes to the tunnel, through `hostaddr`; the host
+    /// stays the database's, because TLS checks the certificate against it.
+    pub fn to_tunneled_url(&self, local_port: u16) -> String {
+        self.url(Some(local_port))
+    }
+
+    fn url(&self, tunnel_port: Option<u16>) -> String {
         let mut url = format!("postgres://{}", encode_url_part(&self.user));
         if let Some(password) = self.password.as_deref().filter(|p| !p.is_empty()) {
             url.push(':');
@@ -107,7 +215,10 @@ impl ConnectionConfig {
         url.push('@');
         url.push_str(&url_host(self.host.trim()));
         url.push(':');
-        url.push_str(self.port.trim());
+        match tunnel_port {
+            Some(port) => url.push_str(&port.to_string()),
+            None => url.push_str(self.port.trim()),
+        }
         url.push('/');
         url.push_str(&encode_url_part(&self.database));
         let mode = if self.is_socket() {
@@ -120,6 +231,9 @@ impl ConnectionConfig {
         if let Some(ca) = self.ca_file() {
             url.push_str("&sslrootcert=");
             url.push_str(&encode_url_part(ca));
+        }
+        if tunnel_port.is_some() {
+            url.push_str("&hostaddr=127.0.0.1");
         }
         if self.read_only {
             // Sent in the startup packet, so it is the session's own default:
@@ -404,6 +518,8 @@ mod tests {
             ssl_mode: SslMode::default(),
             ssl_root_cert: None,
             read_only: false,
+            ssh: None,
+            host_keys: None,
         }
     }
 
@@ -462,6 +578,8 @@ mod tests {
             ssl_mode: mode,
             ssl_root_cert: ca.map(str::to_string),
             read_only: false,
+            ssh: None,
+            host_keys: None,
             ..config(host, "postgres", None, "postgres")
         }
     }
@@ -536,6 +654,8 @@ mod tests {
         );
         let config = ConnectionConfig {
             read_only: false,
+            ssh: None,
+            host_keys: None,
             ..config
         };
         assert_eq!(parse(&config).get_options(), None);

@@ -17,22 +17,36 @@ export function getPasswordStorage(): Promise<PasswordStorage> {
   return invoke<PasswordStorage>("password_storage");
 }
 
+/**
+ * Which of a connection's secrets: the database password, or the SSH
+ * password or key passphrase. Each is filed apart, so a connection can have
+ * both.
+ */
+export type SecretKind = "database" | "ssh";
+
 /** The saved password, or `null` if the connection has none. */
-export function getSavedPassword(id: string): Promise<string | null> {
-  return invoke<string | null>("get_connection_password", { id });
+export function getSavedPassword(
+  id: string,
+  kind?: SecretKind,
+): Promise<string | null> {
+  return invoke<string | null>("get_connection_password", { id, kind });
 }
 
 /** Save a password; `null` or `""` removes the saved one. */
 export function savePassword(
   id: string,
   password: string | null,
+  kind?: SecretKind,
 ): Promise<void> {
-  return invoke<void>("set_connection_password", { id, password });
+  return invoke<void>("set_connection_password", { id, password, kind });
 }
 
 /** Remove the saved password, if there is one. */
-export function deleteSavedPassword(id: string): Promise<void> {
-  return invoke<void>("delete_connection_password", { id });
+export function deleteSavedPassword(
+  id: string,
+  kind?: SecretKind,
+): Promise<void> {
+  return invoke<void>("delete_connection_password", { id, kind });
 }
 
 /**

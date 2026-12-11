@@ -6,6 +6,7 @@
 //! - `types.rs` - Shared data structures (ConnectionConfig, QueryResult, etc.)
 //! - `state.rs` - Application state management
 //! - `secrets.rs` - Connection passwords: the OS keychain, or a private file
+//! - `ssh.rs` - SSH tunnels to databases only an SSH server can reach
 //! - `commands/` - Tauri command handlers
 //!   - `connections.rs` - Connection CRUD operations
 //!   - `queries.rs` - Query execution and schema introspection
@@ -23,6 +24,7 @@ mod drivers;
 mod exporters;
 mod secrets;
 mod sql;
+mod ssh;
 mod state;
 mod types;
 
@@ -55,6 +57,7 @@ pub fn run() {
             commands::set_connection_password,
             commands::delete_connection_password,
             commands::password_storage,
+            commands::trust_ssh_host_key,
             // Query commands
             commands::get_schemas,
             commands::get_tables,
@@ -83,6 +86,10 @@ pub fn run() {
                 app.path().app_config_dir()?.join("passwords.json"),
             ));
             app.manage(secrets.clone());
+            // Host keys the user has trusted, beside the passwords.
+            app.manage(ssh::HostKeyFiles::new(
+                app.path().app_config_dir()?.join("known_hosts"),
+            ));
             // Passwords saved to the file while there was no keychain move
             // into one that has appeared since.
             tauri::async_runtime::spawn_blocking(move || match secrets.move_file_into_keychain() {

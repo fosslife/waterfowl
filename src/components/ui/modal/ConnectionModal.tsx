@@ -15,6 +15,8 @@ import {
   AlertTriangle,
   ShieldCheck,
   FolderOpen,
+  Network,
+  Fingerprint,
 } from "lucide-react";
 import { Button } from "@components/ui/button/Button";
 import { Input } from "@components/ui/input/Input";
@@ -26,12 +28,19 @@ import {
   getConnection,
   StoredConnection,
   type SslMode,
+  type SshAuth,
 } from "@services/connections";
 import {
   getPasswordStorage,
   getSavedPassword,
   type PasswordStorage,
 } from "@services/secrets";
+import {
+  connectErrorMessage,
+  trustHostKey,
+  unknownHostKey,
+  type UnknownHostKey,
+} from "@services/ssh";
 import styles from "./ConnectionModal.module.css";
 
 export type ConnectionModalMode =
@@ -51,6 +60,14 @@ interface FormData {
   ssl_mode: SslMode;
   ssl_root_cert: string;
   read_only: boolean;
+  ssh_enabled: boolean;
+  ssh_host: string;
+  ssh_port: string;
+  ssh_user: string;
+  ssh_auth: SshAuth;
+  ssh_key_path: string;
+  /** The SSH password, or the key's passphrase. */
+  ssh_secret: string;
 }
 
 const SSL_MODES: { value: SslMode; label: string; hint: string }[] = [
@@ -81,6 +98,12 @@ const SSL_MODES: { value: SslMode; label: string; hint: string }[] = [
   },
 ];
 
+const SSH_AUTHS: { value: SshAuth; label: string }[] = [
+  { value: "password", label: "Password" },
+  { value: "key", label: "Private key file" },
+  { value: "agent", label: "SSH agent" },
+];
+
 const verifies = (mode: SslMode) =>
   mode === "verify-ca" || mode === "verify-full";
 
@@ -99,9 +122,20 @@ const INITIAL_FORM_DATA: FormData = {
   ssl_mode: "prefer",
   ssl_root_cert: "",
   read_only: false,
+  ssh_enabled: false,
+  ssh_host: "",
+  ssh_port: "22",
+  ssh_user: "",
+  ssh_auth: "password",
+  ssh_key_path: "",
+  ssh_secret: "",
 };
 
-function fromStored(conn: StoredConnection, password: string | null): FormData {
+function fromStored(
+  conn: StoredConnection,
+  password: string | null,
+  sshSecret: string | null,
+): FormData {
   return {
     name: conn.name,
     host: conn.host,
@@ -114,6 +148,29 @@ function fromStored(conn: StoredConnection, password: string | null): FormData {
     ssl_mode: conn.ssl_mode || "prefer",
     ssl_root_cert: conn.ssl_root_cert ?? "",
     read_only: conn.read_only,
+    ssh_enabled: conn.ssh_enabled,
+    ssh_host: conn.ssh_host,
+    ssh_port: conn.ssh_port || "22",
+    ssh_user: conn.ssh_user,
+    ssh_auth: conn.ssh_auth || "password",
+    ssh_key_path: conn.ssh_key_path ?? "",
+    ssh_secret: sshSecret ?? "",
+  };
+}
+
+/** Whether the SSH secret field means anything for these settings. */
+const usesSshSecret = (f: FormData) => f.ssh_enabled && f.ssh_auth !== "agent";
+
+/** The tunnel as the backend takes it, or `null` without one. */
+function sshConfig(f: FormData) {
+  if (!f.ssh_enabled) return null;
+  return {
+    host: f.ssh_host,
+    port: f.ssh_port,
+    user: f.ssh_user,
+    auth: f.ssh_auth,
+    key_path: f.ssh_auth === "key" ? f.ssh_key_path.trim() || null : null,
+    secret: usesSshSecret(f) ? f.ssh_secret || null : null,
   };
 }
 
@@ -132,7 +189,8 @@ function endpointChanged(a: FormData, b: FormData): boolean {
     a.driver !== b.driver ||
     a.ssl_mode !== b.ssl_mode ||
     a.ssl_root_cert !== b.ssl_root_cert ||
-    a.read_only !== b.read_only
+    a.read_only !== b.read_only ||
+    JSON.stringify(sshConfig(a)) !== JSON.stringify(sshConfig(b))
   );
 }
 
@@ -211,6 +269,8 @@ export function ConnectionModal({
   );
   const [passwordStorage, setPasswordStorage] =
     useState<PasswordStorage | null>(null);
+  // An SSH server Test Connection met whose host key isn't trusted yet.
+  const [hostKey, setHostKey] = useState<UnknownHostKey | null>(null);
 
   const isOpen = mode !== null;
   const kind = mode?.kind;
@@ -222,6 +282,7 @@ export function ConnectionModal({
     setIsTesting(false);
     setOriginal(null);
     setReconnectWarning(null);
+    setHostKey(null);
 
     if (!sourceId) {
       setFormData({ ...INITIAL_FORM_DATA });
@@ -244,8 +305,12 @@ export function ConnectionModal({
         // keychain can't be read this fails, rather than showing a blank
         // password that saving would write back over the real one.
         const password = conn.password ?? (await getSavedPassword(conn.id));
+        const sshSecret =
+          conn.ssh_enabled && conn.ssh_auth !== "agent"
+            ? await getSavedPassword(conn.id, "ssh")
+            : null;
         if (cancelled) return;
-        const loaded = fromStored(conn, password);
+        const loaded = fromStored(conn, password, sshSecret);
         if (kind === "duplicate") {
           setFormData({ ...loaded, name: `${loaded.name} (copy)` });
         } else {
@@ -310,21 +375,34 @@ export function ConnectionModal({
   ) => {
     setFormData((prev) => ({ ...prev, [e.target.id]: e.target.value }));
     setReconnectWarning(null);
+    setHostKey(null);
   };
 
-  const chooseCaFile = async () => {
+  const setChecked =
+    (field: "read_only" | "ssh_enabled") =>
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const checked = e.target.checked;
+      setFormData((prev) => ({ ...prev, [field]: checked }));
+      setReconnectWarning(null);
+      setHostKey(null);
+    };
+
+  const chooseFile = async (
+    title: string,
+    field: "ssl_root_cert" | "ssh_key_path",
+  ) => {
     try {
       const path = await openFileDialog({
-        title: "Choose a CA certificate file",
+        title,
         multiple: false,
         directory: false,
       });
       if (typeof path === "string") {
-        setFormData((prev) => ({ ...prev, ssl_root_cert: path }));
+        setFormData((prev) => ({ ...prev, [field]: path }));
         setReconnectWarning(null);
       }
     } catch (e) {
-      console.error("Failed to choose a CA file:", e);
+      console.error("Failed to choose a file:", e);
       toast.error(`Couldn't open the file chooser: ${e}`);
     }
   };
@@ -341,6 +419,7 @@ export function ConnectionModal({
 
   const handleTestConnection = async () => {
     setIsTesting(true);
+    setHostKey(null);
     try {
       await invoke("test_connection", {
         connection: {
@@ -356,16 +435,33 @@ export function ConnectionModal({
           // Starting read-only is a startup option some poolers refuse, so
           // test it too.
           read_only: formData.read_only,
+          ssh: sshConfig(formData),
         },
       });
       toast.success(
         `Successfully connected to ${formData.host}:${formData.port}/${formData.database}`,
       );
-    } catch (error: any) {
-      toast.error(`Connection failed: ${error}`);
+    } catch (error: unknown) {
+      const key = unknownHostKey(error);
+      if (key) {
+        setHostKey(key);
+      } else {
+        toast.error(`Connection failed: ${connectErrorMessage(error)}`);
+      }
     } finally {
       setIsTesting(false);
     }
+  };
+
+  const trustAndTest = async () => {
+    if (!hostKey) return;
+    try {
+      await trustHostKey(hostKey);
+    } catch (e) {
+      toast.error(`Couldn't trust the host key: ${e}`);
+      return;
+    }
+    await handleTestConnection();
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -396,6 +492,13 @@ export function ConnectionModal({
         default_schema: formData.default_schema,
         ...tls,
         read_only: formData.read_only,
+        ssh_enabled: formData.ssh_enabled,
+        ssh_host: formData.ssh_host.trim(),
+        ssh_port: formData.ssh_port.trim(),
+        ssh_user: formData.ssh_user.trim(),
+        ssh_auth: formData.ssh_auth,
+        ssh_key_path: sshConfig(formData)?.key_path ?? null,
+        ssh_secret: usesSshSecret(formData) ? formData.ssh_secret : null,
       });
       await refreshConnections();
       toast.success(copy.saved);
@@ -465,10 +568,9 @@ export function ConnectionModal({
                   <div className={styles.notice}>
                     <Info size={14} className={styles.noticeIcon} />
                     <span>
-                      This connection is open. Changing the host, port,
-                      database, credentials, TLS settings or read-only mode
-                      reconnects it when you save: open tabs close and any
-                      uncommitted transaction is rolled back.
+                      This connection is open. Changing anything but its name or
+                      default schema reconnects it when you save: open tabs
+                      close and any uncommitted transaction is rolled back.
                     </span>
                   </div>
                 )
@@ -577,6 +679,161 @@ export function ConnectionModal({
               <div className={styles.card}>
                 <div className={styles.cardHeader}>
                   <div className={styles.cardIconWrapper}>
+                    <Network size={14} className={styles.cardIcon} />
+                  </div>
+                  <h3 className={styles.cardTitle}>SSH Tunnel</h3>
+                </div>
+                <label className={styles.checkboxField}>
+                  <input
+                    id="ssh_enabled"
+                    type="checkbox"
+                    checked={formData.ssh_enabled}
+                    onChange={setChecked("ssh_enabled")}
+                  />
+                  Connect through an SSH server
+                </label>
+                {formData.ssh_enabled && (
+                  <>
+                    <p className={styles.hint}>
+                      The host and port above are then the database as the SSH
+                      server sees it, such as <code>localhost</code> for one
+                      running on the SSH server itself.
+                    </p>
+                    <div className={styles.gridTwoThird}>
+                      <Input
+                        id="ssh_host"
+                        label="SSH Host"
+                        placeholder="bastion.example.com"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={formData.ssh_host}
+                        onChange={handleChange}
+                      />
+                      <Input
+                        id="ssh_port"
+                        label="SSH Port"
+                        placeholder="22"
+                        value={formData.ssh_port}
+                        onChange={handleChange}
+                      />
+                    </div>
+                    <div className={styles.gridHalf}>
+                      <Input
+                        id="ssh_user"
+                        label="SSH User"
+                        autoComplete="off"
+                        spellCheck={false}
+                        value={formData.ssh_user}
+                        onChange={handleChange}
+                      />
+                      <div className={styles.field}>
+                        <label htmlFor="ssh_auth" className={styles.fieldLabel}>
+                          Log In With
+                        </label>
+                        <select
+                          id="ssh_auth"
+                          className={styles.select}
+                          value={formData.ssh_auth}
+                          onChange={handleChange}
+                        >
+                          {SSH_AUTHS.map((a) => (
+                            <option key={a.value} value={a.value}>
+                              {a.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                    {formData.ssh_auth === "password" && (
+                      <Input
+                        id="ssh_secret"
+                        label="SSH Password"
+                        type="password"
+                        placeholder="••••••••"
+                        value={formData.ssh_secret}
+                        onChange={handleChange}
+                      />
+                    )}
+                    {formData.ssh_auth === "key" && (
+                      <>
+                        <div className={styles.fileRow}>
+                          <Input
+                            id="ssh_key_path"
+                            label="Private Key File"
+                            placeholder="~/.ssh/id_ed25519"
+                            autoComplete="off"
+                            spellCheck={false}
+                            value={formData.ssh_key_path}
+                            onChange={handleChange}
+                          />
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            onClick={() =>
+                              chooseFile(
+                                "Choose a private key file",
+                                "ssh_key_path",
+                              )
+                            }
+                            title="Choose a private key file"
+                          >
+                            <FolderOpen size={14} />
+                            Browse
+                          </Button>
+                        </div>
+                        <Input
+                          id="ssh_secret"
+                          label="Key Passphrase (if it has one)"
+                          type="password"
+                          value={formData.ssh_secret}
+                          onChange={handleChange}
+                        />
+                      </>
+                    )}
+                    {formData.ssh_auth === "agent" && (
+                      <p className={styles.hint}>
+                        Tries each key your running SSH agent holds (the ones{" "}
+                        <code>ssh-add -l</code> lists). Nothing is saved.
+                      </p>
+                    )}
+                    {hostKey && (
+                      <div className={styles.notice} data-variant="warning">
+                        <Fingerprint size={14} className={styles.noticeIcon} />
+                        <div className={styles.noticeBody}>
+                          <span>
+                            Waterfowl hasn't connected to the SSH server{" "}
+                            {hostKey.host}:{hostKey.port} before. Its host key
+                            fingerprint is
+                          </span>
+                          <code className={styles.fingerprint}>
+                            {hostKey.fingerprint}
+                          </code>
+                          <span>
+                            Trust it only if it matches the one the server's
+                            administrator gives you, or that{" "}
+                            <code>ssh-keygen -lf</code> shows for the server's
+                            host key file.
+                          </span>
+                          <div>
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              onClick={trustAndTest}
+                              disabled={busy}
+                            >
+                              Trust and test again
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className={styles.card}>
+                <div className={styles.cardHeader}>
+                  <div className={styles.cardIconWrapper}>
                     <ShieldCheck size={14} className={styles.cardIcon} />
                   </div>
                   <h3 className={styles.cardTitle}>Security</h3>
@@ -625,7 +882,12 @@ export function ConnectionModal({
                           <Button
                             type="button"
                             variant="secondary"
-                            onClick={chooseCaFile}
+                            onClick={() =>
+                              chooseFile(
+                                "Choose a CA certificate file",
+                                "ssl_root_cert",
+                              )
+                            }
                             title="Choose a CA certificate file"
                           >
                             <FolderOpen size={14} />
@@ -648,14 +910,7 @@ export function ConnectionModal({
                       id="read_only"
                       type="checkbox"
                       checked={formData.read_only}
-                      onChange={(e) => {
-                        const checked = e.target.checked;
-                        setFormData((prev) => ({
-                          ...prev,
-                          read_only: checked,
-                        }));
-                        setReconnectWarning(null);
-                      }}
+                      onChange={setChecked("read_only")}
                       aria-describedby="read_only_hint"
                     />
                     Read-only

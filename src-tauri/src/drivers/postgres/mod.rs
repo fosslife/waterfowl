@@ -11,6 +11,8 @@ use relation::RelationKind;
 pub use session::PgSession;
 pub use stream::StreamProgress;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::{AssertSqlSafe, Connection, Row};
@@ -18,10 +20,11 @@ use sqlx::{AssertSqlSafe, Connection, Row};
 use crate::sql::qualified;
 
 use crate::drivers::DatabaseDriver;
+use crate::ssh::Tunnel;
 use crate::types::{
-    ColumnFilter, ConnectionConfig, DatabaseInfo, EnumValues, FunctionInfo, IndexInfo,
-    PaginatedTableData, QueryResult, SchemaObject, SchemaObjects, SequenceInfo, TableColumn,
-    TableStructure,
+    ColumnFilter, ConnectError, ConnectionConfig, DatabaseInfo, EnumValues, FunctionInfo,
+    IndexInfo, PaginatedTableData, QueryResult, SchemaObject, SchemaObjects, SequenceInfo,
+    TableColumn, TableStructure,
 };
 
 /// PostgreSQL driver wrapping a connection pool.
@@ -35,23 +38,34 @@ pub struct PostgresDriver {
     /// pinning one from the pool. Contains the password, exactly as the pool's
     /// own connect options already do.
     url: String,
+    /// The SSH tunnel `url` goes through, if the connection uses one. Shared
+    /// by every clone; closed with the connection.
+    tunnel: Option<Arc<Tunnel>>,
 }
 
 impl PostgresDriver {
     /// Establish a new connection to a PostgreSQL database.
-    pub async fn connect(config: &ConnectionConfig) -> Result<Self, String> {
-        let url = config.to_connection_url();
+    pub async fn connect(config: &ConnectionConfig) -> Result<Self, ConnectError> {
+        let (url, tunnel) = route(config).await?;
 
-        probe(config, &url).await?;
+        // The probe proves the server reachable and the credentials good, so
+        // the pool can open its connections as queries need them.
+        let pool = match probe(config, &url, tunnel.as_deref()).await.and_then(|()| {
+            PgPoolOptions::new()
+                .max_connections(5)
+                .connect_lazy(&url)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(pool) => pool,
+            Err(e) => {
+                if let Some(tunnel) = &tunnel {
+                    tunnel.close().await;
+                }
+                return Err(e.into());
+            }
+        };
 
-        // The probe has proven the server reachable and the credentials good,
-        // so the pool can open its connections as queries need them.
-        let pool = PgPoolOptions::new()
-            .max_connections(5)
-            .connect_lazy(&url)
-            .map_err(|e| e.to_string())?;
-
-        Ok(Self { pool, url })
+        Ok(Self { pool, url, tunnel })
     }
 
     /// Create a session that runs statements on a dedicated connection.
@@ -62,10 +76,52 @@ impl PostgresDriver {
     /// Check that `config` can connect, without keeping the connection.
     /// An associated function rather than part of `DatabaseDriver`, which is
     /// for drivers that are already connected.
-    pub async fn test_connection(config: &ConnectionConfig) -> Result<String, String> {
-        probe(config, &config.to_connection_url()).await?;
+    pub async fn test_connection(config: &ConnectionConfig) -> Result<String, ConnectError> {
+        let (url, tunnel) = route(config).await?;
+        let outcome = probe(config, &url, tunnel.as_deref()).await;
+        if let Some(tunnel) = &tunnel {
+            tunnel.close().await;
+        }
+        outcome?;
         Ok("Connection successful".to_string())
     }
+}
+
+/// The URL to connect with, and the SSH tunnel it goes through when the
+/// connection uses one.
+async fn route(config: &ConnectionConfig) -> Result<(String, Option<Arc<Tunnel>>), ConnectError> {
+    let Some(ssh) = &config.ssh else {
+        return Ok((config.to_connection_url(), None));
+    };
+    if config.is_socket() {
+        return Err(
+            "A Unix socket can't be reached through an SSH tunnel. Enter the \
+                    database's host as the SSH server sees it, such as localhost."
+                .into(),
+        );
+    }
+    let host = config.host.trim();
+    if host.is_empty() {
+        return Err(
+            "Enter the database's host as the SSH server sees it, such as localhost.".into(),
+        );
+    }
+    let port = config
+        .port
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p != 0)
+        .ok_or_else(|| format!("The port {:?} isn't a number from 1 to 65535.", config.port))?;
+    let files = config
+        .host_keys
+        .clone()
+        .ok_or("No known_hosts file to check the SSH server's host key against.")?;
+    let tunnel = Tunnel::open(ssh, files, host, port).await?;
+    Ok((
+        config.to_tunneled_url(tunnel.local_port()),
+        Some(Arc::new(tunnel)),
+    ))
 }
 
 /// How long to wait for a server to accept a connection before giving up.
@@ -79,17 +135,23 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// reports only `PoolTimedOut`, so a wrong port meant half a minute of waiting
 /// followed by a message that hid the cause. A single attempt fails fast with
 /// the real error, and the timeout bounds an unreachable host.
-async fn probe(config: &ConnectionConfig, url: &str) -> Result<(), String> {
+///
+/// Through a tunnel, a failure to reach the database through the SSH server
+/// is reported instead of sqlx's error, which only sees the socket close.
+async fn probe(
+    config: &ConnectionConfig,
+    url: &str,
+    tunnel: Option<&Tunnel>,
+) -> Result<(), String> {
     check_ca_file(config)?;
     match tokio::time::timeout(CONNECT_TIMEOUT, sqlx::PgConnection::connect(url)).await {
         Ok(Ok(conn)) => {
             let _ = conn.close().await;
             Ok(())
         }
-        Ok(Err(e)) => Err(explain_read_only_error(
-            config,
-            explain_tls_error(config, e.to_string()),
-        )),
+        Ok(Err(e)) => Err(tunnel.and_then(Tunnel::take_last_error).unwrap_or_else(|| {
+            explain_read_only_error(config, explain_tls_error(config, e.to_string()))
+        })),
         Err(_) => Err(format!(
             "Timed out after {}s connecting to {}:{}. Check the host and port, \
              and that the server is reachable from this machine.",
@@ -757,6 +819,9 @@ impl DatabaseDriver for PostgresDriver {
 
     async fn close(&self) {
         self.pool.close().await;
+        if let Some(tunnel) = &self.tunnel {
+            tunnel.close().await;
+        }
     }
 }
 
@@ -779,6 +844,8 @@ mod tests {
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
             read_only: false,
+            ssh: None,
+            host_keys: None,
         }
     }
 
@@ -796,13 +863,19 @@ mod tests {
             "took {:?}",
             started.elapsed()
         );
-        assert!(err.to_lowercase().contains("refused"), "got: {err}");
+        assert!(
+            err.to_string().to_lowercase().contains("refused"),
+            "got: {err}"
+        );
 
         let err = PostgresDriver::connect(&config_for_port("1"))
             .await
             .err()
             .expect("connect should fail");
-        assert!(err.to_lowercase().contains("refused"), "got: {err}");
+        assert!(
+            err.to_string().to_lowercase().contains("refused"),
+            "got: {err}"
+        );
     }
 }
 
@@ -855,6 +928,8 @@ mod dev_database_tests {
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
             read_only: false,
+            ssh: None,
+            host_keys: None,
         };
         // The pool connects lazily, so query through it before dropping the
         // role: that proves the pool's own logins work, not just the probe.
@@ -890,6 +965,8 @@ mod dev_database_tests {
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
             read_only: false,
+            ssh: None,
+            host_keys: None,
         }
     }
 
@@ -1055,6 +1132,8 @@ mod tls_tests {
             ssl_mode: mode,
             ssl_root_cert: ca.map(str::to_string),
             read_only: false,
+            ssh: None,
+            host_keys: None,
         }
     }
 
@@ -1118,5 +1197,251 @@ mod tls_tests {
             explain_tls_error(&config(SslMode::Require, None), other.into()),
             other
         );
+    }
+}
+
+/// Tunnels through the dev SSH server (`ssh` in `dev/compose.yaml`) to the
+/// dev database, which it reaches as `host.docker.internal:5432`.
+#[cfg(test)]
+mod ssh_tunnel_tests {
+    use super::*;
+    use crate::ssh::{HostKeyFiles, trust_host_key};
+    use crate::test_support::{ScratchDir, dev_database_unreachable, dev_ssh_file};
+    use crate::types::{SshAuth, SshConfig, UnknownHostKey};
+
+    struct Trust {
+        _dir: ScratchDir,
+        files: HostKeyFiles,
+    }
+
+    fn untrusted() -> Trust {
+        let dir = ScratchDir::new("waterfowl-ssh-test");
+        let files = HostKeyFiles {
+            app: dir.join("known_hosts"),
+            user: None,
+        };
+        Trust { _dir: dir, files }
+    }
+
+    fn config(
+        trust: &Trust,
+        auth: SshAuth,
+        key: Option<&str>,
+        secret: Option<&str>,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            id: None,
+            name: "tunnel".into(),
+            host: "host.docker.internal".into(),
+            port: "5432".into(),
+            user: "postgres".into(),
+            password: Some("postgres".into()),
+            database: "waterfowl_test".into(),
+            driver: "postgres".into(),
+            default_schema: "public".into(),
+            ssl_mode: crate::types::SslMode::default(),
+            ssl_root_cert: None,
+            read_only: false,
+            ssh: Some(SshConfig {
+                host: "localhost".into(),
+                port: "2222".into(),
+                user: "waterfowl".into(),
+                auth,
+                key_path: key.map(dev_ssh_file),
+                secret: secret.map(str::to_string),
+            }),
+            host_keys: Some(trust.files.clone()),
+        }
+    }
+
+    fn password(trust: &Trust, password: &str) -> ConnectionConfig {
+        config(trust, SshAuth::Password, None, Some(password))
+    }
+
+    /// The dev SSH server's host key, as an unknown key error reports it, or
+    /// `None` when the server can't be reached (the test then skips).
+    async fn host_key(trust: &Trust) -> Option<UnknownHostKey> {
+        match PostgresDriver::test_connection(&password(trust, "waterfowl")).await {
+            Err(ConnectError::UnknownHostKey { unknown_host_key }) => Some(unknown_host_key),
+            Err(ConnectError::Message(m)) if m.contains("connect to the SSH server") => {
+                dev_database_unreachable(m);
+                None
+            }
+            other => panic!("expected an unknown host key, got {other:?}"),
+        }
+    }
+
+    /// A store that trusts the dev SSH server, as after the user accepted
+    /// its fingerprint.
+    async fn trusted() -> Option<Trust> {
+        let trust = untrusted();
+        let key = host_key(&trust).await?;
+        trust_host_key(&key.host, key.port, &key.key, &trust.files).unwrap();
+        Some(trust)
+    }
+
+    #[tokio::test]
+    async fn an_unknown_host_is_refused_until_trusted() {
+        let trust = untrusted();
+        let Some(key) = host_key(&trust).await else {
+            return;
+        };
+        assert_eq!((key.host.as_str(), key.port), ("localhost", 2222));
+        assert!(key.fingerprint.starts_with("SHA256:"), "{key:?}");
+        assert!(
+            !trust.files.app.exists(),
+            "nothing recorded before trusting"
+        );
+
+        trust_host_key(&key.host, key.port, &key.key, &trust.files).unwrap();
+        PostgresDriver::test_connection(&password(&trust, "waterfowl"))
+            .await
+            .expect("trusted now");
+    }
+
+    #[tokio::test]
+    async fn queries_run_through_the_tunnel_until_it_closes() {
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        let driver = PostgresDriver::connect(&password(&trust, "waterfowl"))
+            .await
+            .expect("connect through the tunnel");
+        let port = driver.tunnel.as_ref().expect("a tunnel").local_port();
+
+        let schemas = driver.get_schemas().await.expect("query over the pool");
+        assert!(schemas.iter().any(|s| s == "public"));
+        let session = driver.open_session();
+        let (result, _) = session
+            .execute_query("SELECT 1 AS one")
+            .await
+            .expect("query in an editor session");
+        assert_eq!(result.rows.len(), 1);
+
+        session.close().await;
+        driver.close().await;
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "the tunnel's port should be closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn logs_in_with_key_files() {
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        for (key, passphrase) in [
+            ("id_ed25519", None),
+            ("id_rsa", None),
+            ("id_ed25519_passphrase", Some("waterfowl")),
+        ] {
+            PostgresDriver::test_connection(&config(&trust, SshAuth::Key, Some(key), passphrase))
+                .await
+                .unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+
+        let err = PostgresDriver::test_connection(&config(
+            &trust,
+            SshAuth::Key,
+            Some("id_ed25519_passphrase"),
+            None,
+        ))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("protected by a passphrase"), "{err}");
+    }
+
+    /// Needs an agent holding `dev/ssh/id_ed25519` at `SSH_AUTH_SOCK`, which
+    /// CI starts. `WATERFOWL_SSH_AGENT_TEST` says it's there.
+    #[tokio::test]
+    async fn logs_in_with_the_agent() {
+        if std::env::var_os("WATERFOWL_SSH_AGENT_TEST").is_none() {
+            eprintln!("skipping: WATERFOWL_SSH_AGENT_TEST isn't set");
+            return;
+        }
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        PostgresDriver::test_connection(&config(&trust, SshAuth::Agent, None, None))
+            .await
+            .expect("log in with the agent's key");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_is_reported_as_such() {
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        let err = PostgresDriver::test_connection(&password(&trust, "wrong"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("refused the password for waterfowl"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_changed_host_key_is_refused() {
+        let trust = untrusted();
+        let Some(key) = host_key(&trust).await else {
+            return;
+        };
+        // Some other key of the same type, recorded for the server.
+        let algorithm = key.key.split(' ').next().unwrap();
+        let other = ["id_ed25519", "id_rsa"]
+            .into_iter()
+            .map(|file| {
+                russh::keys::load_secret_key(dev_ssh_file(file), None)
+                    .unwrap()
+                    .public_key()
+                    .to_openssh()
+                    .unwrap()
+            })
+            .find(|k| k.starts_with(algorithm))
+            .unwrap_or_else(|| panic!("no dev key of type {algorithm}"));
+        trust_host_key(&key.host, key.port, &other, &trust.files).unwrap();
+
+        let err = PostgresDriver::test_connection(&password(&trust, "waterfowl"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("presented a different host key"), "{err}");
+        assert!(err.contains("line 1 of"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_database_the_ssh_server_cant_reach_is_explained() {
+        let Some(trust) = trusted().await else {
+            return;
+        };
+        let config = ConnectionConfig {
+            port: "1".into(),
+            ..password(&trust, "waterfowl")
+        };
+        let err = PostgresDriver::test_connection(&config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("couldn't reach the database at host.docker.internal:1"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_unix_socket_cant_be_tunneled() {
+        let trust = untrusted();
+        let config = ConnectionConfig {
+            host: "/var/run/postgresql".into(),
+            ..password(&trust, "waterfowl")
+        };
+        let err = PostgresDriver::test_connection(&config)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Unix socket"), "{err}");
     }
 }

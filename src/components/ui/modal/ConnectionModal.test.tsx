@@ -12,6 +12,8 @@ import {
 import type { StoredConnection } from "@services/connections";
 import { getPasswordStorage, getSavedPassword } from "@services/secrets";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { invoke } from "@tauri-apps/api/core";
+import { trustHostKey } from "@services/ssh";
 
 vi.mock("@services/connections", () => ({
   getConnections: vi.fn(),
@@ -21,6 +23,13 @@ vi.mock("@services/connections", () => ({
 }));
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+
+vi.mock("@services/ssh", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@services/ssh")>()),
+  trustHostKey: vi.fn(),
+}));
 
 vi.mock("@services/secrets", () => ({
   getSavedPassword: vi.fn(),
@@ -40,6 +49,12 @@ const SAVED: StoredConnection = {
   ssl_mode: "prefer",
   ssl_root_cert: null,
   read_only: false,
+  ssh_enabled: false,
+  ssh_host: "",
+  ssh_port: "22",
+  ssh_user: "",
+  ssh_auth: "password",
+  ssh_key_path: null,
   created_at: "2026-01-01T00:00:00Z",
   updated_at: "2026-01-01T00:00:00Z",
 };
@@ -345,5 +360,98 @@ describe("ConnectionModal and read-only mode", () => {
     expect(findOpenWork).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(new RegExp(OPEN_WORK))).toBeTruthy();
     expect(saveConnection).not.toHaveBeenCalled();
+  });
+});
+
+describe("ConnectionModal and SSH tunnels", () => {
+  const TUNNELED: StoredConnection = {
+    ...SAVED,
+    ssh_enabled: true,
+    ssh_host: "bastion.example.com",
+    ssh_port: "22",
+    ssh_user: "me",
+    ssh_auth: "password",
+    ssh_key_path: null,
+  };
+  const HOST_KEY = {
+    host: "bastion.example.com",
+    port: 22,
+    fingerprint: "SHA256:k3yF1ngerpr1nt",
+    key: "ssh-ed25519 AAAA",
+  };
+
+  it("loads the tunnel and its password, filed apart", async () => {
+    vi.mocked(getConnection).mockResolvedValue(TUNNELED);
+    vi.mocked(getSavedPassword).mockImplementation(async (_id, kind) =>
+      kind === "ssh" ? "tunnel-pw" : "secret",
+    );
+    await renderEdit();
+
+    expect(getSavedPassword).toHaveBeenCalledWith("c1", "ssh");
+    expect((screen.getByLabelText("SSH Host") as HTMLInputElement).value).toBe(
+      "bastion.example.com",
+    );
+    expect(
+      (screen.getByLabelText("SSH Password") as HTMLInputElement).value,
+    ).toBe("tunnel-pw");
+  });
+
+  it("saves a new tunnel and reconnects", async () => {
+    const { onSaved } = await renderEdit({ open: false });
+    expect(screen.queryByLabelText("SSH Host")).toBeNull();
+
+    await userEvent.click(
+      screen.getByRole("checkbox", { name: "Connect through an SSH server" }),
+    );
+    await userEvent.type(screen.getByLabelText("SSH Host"), "bastion");
+    await userEvent.type(screen.getByLabelText("SSH User"), "me");
+    await userEvent.selectOptions(screen.getByLabelText("Log In With"), "key");
+    await userEvent.type(screen.getByLabelText("Private Key File"), "~/k");
+    await save("Save Changes");
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith("c1", true));
+    expect(saveConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ssh_enabled: true,
+        ssh_host: "bastion",
+        ssh_port: "22",
+        ssh_user: "me",
+        ssh_auth: "key",
+        ssh_key_path: "~/k",
+        ssh_secret: "",
+      }),
+    );
+  });
+
+  it("offers to trust an unknown host key, then tests again", async () => {
+    vi.mocked(getConnection).mockResolvedValue(TUNNELED);
+    vi.mocked(invoke)
+      .mockReset()
+      .mockRejectedValueOnce({ unknown_host_key: HOST_KEY })
+      .mockResolvedValueOnce("Connection successful");
+    await renderEdit();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: /Test Connection/ }),
+    );
+    expect(await screen.findByText(HOST_KEY.fingerprint)).toBeTruthy();
+    expect(invoke).toHaveBeenCalledWith("test_connection", {
+      connection: expect.objectContaining({
+        ssh: expect.objectContaining({
+          host: "bastion.example.com",
+          auth: "password",
+          secret: "secret",
+        }),
+      }),
+    });
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Trust and test again" }),
+    );
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    expect(trustHostKey).toHaveBeenCalledWith(HOST_KEY);
+    await waitFor(() =>
+      expect(screen.queryByText(HOST_KEY.fingerprint)).toBeNull(),
+    );
   });
 });

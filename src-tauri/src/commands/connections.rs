@@ -7,14 +7,32 @@
 use std::sync::Arc;
 
 use crate::drivers::{DatabaseDriver, DriverConnection};
-use crate::secrets::{self, Secrets, Storage};
+use crate::secrets::{self, SecretKind, Secrets, Storage};
+use crate::ssh::{self, HostKeyFiles};
 use crate::state::AppState;
-use crate::types::{ConnectionConfig, SessionActivity, SessionWork};
+use crate::types::{ConnectError, ConnectionConfig, SessionActivity, SessionWork};
 
-/// Test a connection without establishing a persistent connection.
+/// Test a connection without establishing a persistent connection. The form
+/// sends what it shows, secrets included, so nothing is looked up.
 #[tauri::command]
-pub async fn test_connection(connection: ConnectionConfig) -> Result<String, String> {
+pub async fn test_connection(
+    host_keys: tauri::State<'_, HostKeyFiles>,
+    mut connection: ConnectionConfig,
+) -> Result<String, ConnectError> {
+    connection.host_keys = Some(host_keys.inner().clone());
     DriverConnection::test(&connection).await
+}
+
+/// Trust an SSH server's host key, after the user has compared its
+/// fingerprint. `key` is the one an `unknown_host_key` error carried.
+#[tauri::command]
+pub async fn trust_ssh_host_key(
+    host_keys: tauri::State<'_, HostKeyFiles>,
+    host: String,
+    port: u16,
+    key: String,
+) -> Result<(), String> {
+    ssh::trust_host_key(&host, port, &key, host_keys.inner())
 }
 
 /// Establish a persistent connection to a database.
@@ -23,23 +41,24 @@ pub async fn test_connection(connection: ConnectionConfig) -> Result<String, Str
 /// Replacing a live connection for the same id closes the old pool, so a
 /// reconnect can't strand one.
 ///
-/// A saved connection's password is looked up here when `connection`
-/// doesn't carry one.
+/// A saved connection's password and SSH secret are looked up here when
+/// `connection` doesn't carry them.
 #[tauri::command]
 pub async fn establish_connection(
     state: tauri::State<'_, AppState>,
     secrets: tauri::State<'_, Arc<Secrets>>,
+    host_keys: tauri::State<'_, HostKeyFiles>,
     id: String,
     mut connection: ConnectionConfig,
-) -> Result<String, String> {
-    // Nothing to look up: don't open the keychain (or prompt) for nothing.
-    if connection.password.is_none() && connection.id.is_some() {
+) -> Result<String, ConnectError> {
+    if secrets::needs_lookup(&connection) {
         connection = secrets::run(secrets.inner().clone(), move |s| {
-            s.fill_password(&mut connection)?;
+            s.fill_secrets(&mut connection)?;
             Ok(connection)
         })
         .await?;
     }
+    connection.host_keys = Some(host_keys.inner().clone());
     let driver_conn = DriverConnection::connect(&connection).await?;
 
     let replaced = state.connections.lock().unwrap().insert(id, driver_conn);
@@ -101,8 +120,10 @@ pub async fn close_connection(state: tauri::State<'_, AppState>, id: String) -> 
 pub async fn get_connection_password(
     secrets: tauri::State<'_, Arc<Secrets>>,
     id: String,
+    kind: Option<SecretKind>,
 ) -> Result<Option<String>, String> {
-    secrets::run(secrets.inner().clone(), move |s| s.get(&id)).await
+    let account = secrets::account(&id, kind.unwrap_or_default());
+    secrets::run(secrets.inner().clone(), move |s| s.get(&account)).await
 }
 
 /// Save a connection's password. `None` or an empty password removes the
@@ -111,10 +132,12 @@ pub async fn get_connection_password(
 pub async fn set_connection_password(
     secrets: tauri::State<'_, Arc<Secrets>>,
     id: String,
+    kind: Option<SecretKind>,
     password: Option<String>,
 ) -> Result<(), String> {
+    let account = secrets::account(&id, kind.unwrap_or_default());
     secrets::run(secrets.inner().clone(), move |s| {
-        s.set(&id, password.as_deref())
+        s.set(&account, password.as_deref())
     })
     .await
 }
@@ -124,8 +147,10 @@ pub async fn set_connection_password(
 pub async fn delete_connection_password(
     secrets: tauri::State<'_, Arc<Secrets>>,
     id: String,
+    kind: Option<SecretKind>,
 ) -> Result<(), String> {
-    secrets::run(secrets.inner().clone(), move |s| s.delete(&id)).await
+    let account = secrets::account(&id, kind.unwrap_or_default());
+    secrets::run(secrets.inner().clone(), move |s| s.delete(&account)).await
 }
 
 /// Where passwords are saved: the system keychain, or the file used when

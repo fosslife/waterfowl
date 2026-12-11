@@ -10,6 +10,7 @@ import {
   LogOut,
   Terminal,
   Lock,
+  Fingerprint,
 } from "lucide-react";
 import { TabBar } from "@components/ui/tabs/TabBar";
 import { Button } from "@components/ui/button/Button";
@@ -30,6 +31,12 @@ import {
   establishLive,
   sessionsWithOpenWork,
 } from "@services/liveConnection";
+import {
+  connectErrorMessage,
+  trustHostKey,
+  unknownHostKey,
+  type UnknownHostKey,
+} from "@services/ssh";
 import {
   TabProvider,
   useTabs,
@@ -82,6 +89,9 @@ function ConnectionWorkspace() {
   // What the live connection was opened with, which is what the server
   // enforces. Editing the setting reconnects, so the two can't drift apart.
   const [readOnly, setReadOnly] = useState(false);
+  // Set when connecting failed because the SSH server's host key isn't
+  // trusted yet.
+  const [hostKey, setHostKey] = useState<UnknownHostKey | null>(null);
 
   const connection = connections.find((c) => c.id === id);
   const activeTab = getActiveTab();
@@ -96,6 +106,7 @@ function ConnectionWorkspace() {
     setIsSchemaLoading(true);
     setIsDbInfoLoading(true);
     setError(null);
+    setHostKey(null);
     setStatus("connecting");
 
     try {
@@ -137,7 +148,8 @@ function ConnectionWorkspace() {
     } catch (e: any) {
       if (isCancelled()) return;
       console.error(e);
-      setError(e.toString());
+      setHostKey(unknownHostKey(e));
+      setError(connectErrorMessage(e));
       setStatus("failed");
     } finally {
       if (isCancelled()) return;
@@ -281,6 +293,17 @@ function ConnectionWorkspace() {
     initConnection();
   };
 
+  const handleTrustAndConnect = async () => {
+    if (!hostKey) return;
+    try {
+      await trustHostKey(hostKey);
+    } catch (e) {
+      toast.error(`Couldn't trust the host key: ${e}`);
+      return;
+    }
+    handleRetry();
+  };
+
   if (error) {
     return (
       <div className={styles.errorContainer}>
@@ -297,17 +320,40 @@ function ConnectionWorkspace() {
             </div>
           </div>
           <div className={styles.errorMessage}>
-            <p className={styles.errorText}>{error}</p>
+            {hostKey ? (
+              <p className={styles.errorText}>
+                Waterfowl hasn't connected to the SSH server {hostKey.host}:
+                {hostKey.port} before. Its host key fingerprint is{" "}
+                <code className={styles.fingerprint}>
+                  {hostKey.fingerprint}
+                </code>
+                . Trust it only if it matches the one the server's administrator
+                gives you, or that <code>ssh-keygen -lf</code> shows for the
+                server's host key file.
+              </p>
+            ) : (
+              <p className={styles.errorText}>{error}</p>
+            )}
           </div>
           <div className={styles.errorActions}>
-            <Button
-              variant="secondary"
-              onClick={handleRetry}
-              isLoading={isRetrying}
-              className={styles.errorActionBtn}
-            >
-              <RefreshCw size={14} /> Retry
-            </Button>
+            {hostKey ? (
+              <Button
+                onClick={handleTrustAndConnect}
+                isLoading={isRetrying}
+                className={styles.errorActionBtn}
+              >
+                <Fingerprint size={14} /> Trust and connect
+              </Button>
+            ) : (
+              <Button
+                variant="secondary"
+                onClick={handleRetry}
+                isLoading={isRetrying}
+                className={styles.errorActionBtn}
+              >
+                <RefreshCw size={14} /> Retry
+              </Button>
+            )}
             <Button
               variant="ghost"
               onClick={handleEdit}

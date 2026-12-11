@@ -14,6 +14,7 @@ edit data, and export results, without a browser tab in sight.
 ## Features
 
 - **Connections** — save and manage multiple PostgreSQL connections, test them before connecting.
+- **SSH tunnels** — reach a database only an SSH server can see, logging in with a password, a key file or your SSH agent. Host keys are checked against `~/.ssh/known_hosts`, and a new server's fingerprint is shown for you to confirm.
 - **Read-only mode** — per connection: the server refuses writes from the grid and the query editor, so a stray `UPDATE` can't land.
 - **Schema browser** — tables, views, functions, sequences and enums for every schema in the database.
 - **Data grid** — page through table and view data, filter by column, hide columns you don't need, and edit cells in place.
@@ -74,7 +75,10 @@ pnpm seed
 ```
 
 That gives you `postgresql://postgres:postgres@localhost:5432/waterfowl_test`,
-populated with tables covering a wide range of PostgreSQL types.
+populated with tables covering a wide range of PostgreSQL types, and an SSH
+server to tunnel to it through: `localhost:2222`, user and password
+`waterfowl`, with the database at `host.docker.internal:5432` as the SSH
+server sees it (see `dev/compose.yaml`).
 
 Running the tests:
 
@@ -83,9 +87,10 @@ pnpm test                       # frontend
 cd src-tauri && cargo test      # backend
 ```
 
-The backend tests that need a database **skip themselves** when it isn't
-running, and still report success — so bring the database up first, or you'll
-be looking at a green suite that tested nothing.
+The backend tests that need a database (or the SSH server) **skip
+themselves** when it isn't running, and still report success — so bring them
+up first, or you'll be looking at a green suite that tested nothing. Set
+`WATERFOWL_REQUIRE_DEV_DB=1`, as CI does, to make that a failure instead.
 
 Tear it down with `podman compose -f dev/compose.yaml down -v`.
 
@@ -106,3 +111,7 @@ try the builds, then publish the draft on GitHub to ship it.
 Issues and pull requests are welcome. If you're picking up something larger,
 open an issue first so we can talk it through — `TODO.md` tracks what's
 planned and what's known to be broken.
+
+## License
+
+[MIT](LICENSE)

@@ -48,6 +48,16 @@ export function establishLive(id: string, config: StoredConnection) {
         ssl_mode: config.ssl_mode,
         ssl_root_cert: config.ssl_root_cert,
         read_only: config.read_only,
+        // The SSH secret, if any, is looked up by the backend too.
+        ssh: config.ssh_enabled
+          ? {
+              host: config.ssh_host,
+              port: config.ssh_port,
+              user: config.ssh_user,
+              auth: config.ssh_auth,
+              key_path: config.ssh_key_path,
+            }
+          : null,
       },
     }),
   );

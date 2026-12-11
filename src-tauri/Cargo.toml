@@ -2,7 +2,8 @@
 name = "waterfowl"
 version = "0.2.2"
 description = "A Tauri App"
-authors = ["you"]
+authors = ["Sparkenstein"]
+license = "MIT"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -40,6 +41,20 @@ tokio = { version = "1", features = ["time"] }
 tauri-plugin-sql = { version = "2", features = ["sqlite"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
+# SSH tunnels (see `ssh.rs`). ring rather than the default aws-lc-rs: rustls
+# already brings ring in, and aws-lc-rs needs a C toolchain on every platform.
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 # Connection passwords live in the OS credential store (see `secrets.rs`).
 # keyring-core is the API; each platform links only its own store.
 keyring-core = "1"

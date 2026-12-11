@@ -500,6 +500,8 @@ mod dev_database_tests {
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
             read_only: false,
+            ssh: None,
+            host_keys: None,
         };
         match PostgresDriver::connect(&config).await {
             Ok(driver) => Some(driver),
@@ -622,6 +624,8 @@ mod foreign_key_tests {
             ssl_mode: crate::types::SslMode::default(),
             ssl_root_cert: None,
             read_only: false,
+            ssh: None,
+            host_keys: None,
         };
         match PostgresDriver::connect(&config).await {
             Ok(driver) => Some(driver),

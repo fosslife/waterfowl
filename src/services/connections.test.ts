@@ -32,6 +32,12 @@ const INPUT = {
   ssl_mode: "prefer",
   ssl_root_cert: null,
   read_only: false,
+  ssh_enabled: false,
+  ssh_host: "",
+  ssh_port: "22",
+  ssh_user: "",
+  ssh_auth: "password",
+  ssh_key_path: null,
 } satisfies ConnectionInput;
 
 /** Every value written to the database, across all statements. */
@@ -118,6 +124,66 @@ describe("saveConnection", () => {
     expect(updated[updateColumns.indexOf("read_only")]).toBe(0);
   });
 
+  it("saves the SSH settings, inserting and updating", async () => {
+    const ssh = {
+      ssh_enabled: true,
+      ssh_host: "bastion.example.com",
+      ssh_port: "2222",
+      ssh_user: "me",
+      ssh_auth: "key",
+      ssh_key_path: "~/.ssh/id_ed25519",
+    } as const;
+    await saveConnection({ ...INPUT, ...ssh });
+    db.select.mockResolvedValue([{ id: "c1" }]);
+    await saveConnection({ ...INPUT, ...ssh, id: "c1" });
+
+    const [[insert, inserted], [update, updated]] = db.execute.mock.calls;
+    const insertColumns = insert
+      .match(/\(([^)]*)\)/)[1]
+      .split(",")
+      .map((c: string) => c.trim());
+    const updateColumns = [...update.matchAll(/(\w+) = \?/g)].map(
+      (m: RegExpMatchArray) => m[1],
+    );
+    for (const [columns, params] of [
+      [insertColumns, inserted],
+      [updateColumns, updated],
+    ]) {
+      // Every placeholder has its value (the UPDATE's `id = ?` included).
+      expect(columns.length).toBe(params.length);
+      expect(params[columns.indexOf("ssh_enabled")]).toBe(1);
+      expect(params[columns.indexOf("ssh_host")]).toBe("bastion.example.com");
+      expect(params[columns.indexOf("ssh_port")]).toBe("2222");
+      expect(params[columns.indexOf("ssh_user")]).toBe("me");
+      expect(params[columns.indexOf("ssh_auth")]).toBe("key");
+      expect(params[columns.indexOf("ssh_key_path")]).toBe("~/.ssh/id_ed25519");
+    }
+  });
+
+  it("files the SSH secret apart, and only keeps it when it's used", async () => {
+    const ssh = {
+      ssh_enabled: true,
+      ssh_host: "bastion",
+      ssh_port: "22",
+      ssh_user: "me",
+      ssh_auth: "password",
+      ssh_key_path: null,
+      ssh_secret: "tunnel-pw",
+    } as const;
+    await saveConnection({ ...INPUT, ...ssh, id: "c1" });
+    expect(savePassword).toHaveBeenCalledWith("c1", "s3cret");
+    expect(savePassword).toHaveBeenCalledWith("c1", "tunnel-pw", "ssh");
+    expect(writtenValues()).not.toContain("tunnel-pw");
+
+    vi.mocked(savePassword).mockClear();
+    await saveConnection({ ...INPUT, ...ssh, id: "c1", ssh_auth: "agent" });
+    expect(savePassword).toHaveBeenCalledWith("c1", null, "ssh");
+
+    vi.mocked(savePassword).mockClear();
+    await saveConnection({ ...INPUT, ...ssh, id: "c1", ssh_enabled: false });
+    expect(savePassword).toHaveBeenCalledWith("c1", null, "ssh");
+  });
+
   it("saves nothing when the keychain refuses the password", async () => {
     vi.mocked(savePassword).mockRejectedValue("keychain locked");
 
@@ -134,7 +200,8 @@ describe("deleteConnection", () => {
       "DELETE FROM connections WHERE id = ?",
       ["c1"],
     );
-    expect(deleteSavedPassword).toHaveBeenCalledWith("c1");
+    expect(deleteSavedPassword).toHaveBeenCalledWith("c1", "database");
+    expect(deleteSavedPassword).toHaveBeenCalledWith("c1", "ssh");
   });
 
   it("still deletes when the keychain can't be reached", async () => {
@@ -157,6 +224,10 @@ describe("reading connections", () => {
     const [a, b] = await getConnections();
     expect(a.read_only).toBe(true);
     expect(b.read_only).toBe(false);
+
+    db.select.mockResolvedValue([{ id: "s", read_only: 0, ssh_enabled: 1 }]);
+    const [s] = await getConnections();
+    expect(s.ssh_enabled).toBe(true);
 
     db.select.mockResolvedValue([{ id: "a", read_only: 1 }]);
     expect((await getConnection("a"))?.read_only).toBe(true);
